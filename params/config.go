@@ -32,6 +32,10 @@ var (
 	HoleskyGenesisHash = common.HexToHash("0xb5f7f912443c940f21fd611f12828d75b534364ed9e95ca4e307729a4661bde4")
 	SepoliaGenesisHash = common.HexToHash("0x25a5cc106eea7138acab33231d7160d69cb777ee0c2c553fcddf5138993e6dd9")
 	HoodiGenesisHash   = common.HexToHash("0xbbe312868b376a3001692a646dd2d7d1e4406380dfd86b98aa8a34d1557c971b")
+
+	// BKC networks
+	BitkubMainnetGenesisHash = common.HexToHash("0x0000000000000000000000000000000000000000000000000000000000000000") // TODO: fill from BKC genesis
+	BitkubTestnetGenesisHash = common.HexToHash("0x0000000000000000000000000000000000000000000000000000000000000000") // TODO: fill from BKC genesis
 )
 
 func newUint64(val uint64) *uint64 { return &val }
@@ -182,6 +186,80 @@ var (
 			BPO2:   DefaultBPO2BlobConfig,
 		},
 	}
+	// BitkubMainnetChainConfig is the chain parameters to run a node on the Bitkub Chain mainnet (chainID 96).
+	// BKC-specific fork block numbers must be loaded from the actual genesis.json.
+	BitkubMainnetChainConfig = &ChainConfig{
+		ChainID:             big.NewInt(96),
+		HomesteadBlock:      big.NewInt(0),
+		DAOForkBlock:        nil,
+		DAOForkSupport:      true,
+		EIP150Block:         big.NewInt(0),
+		EIP155Block:         big.NewInt(0),
+		EIP158Block:         big.NewInt(0),
+		ByzantiumBlock:      big.NewInt(0),
+		ConstantinopleBlock: big.NewInt(0),
+		PetersburgBlock:     big.NewInt(0),
+		IstanbulBlock:       big.NewInt(0),
+		// BKC forks — fill from actual genesis.json deployment records
+		ErawanBlock:            nil, // EIP-1559 equivalent
+		ChaophrayaBlock:        nil, // PoSA activation
+		ChaophrayaBangkokBlock: nil, // not applicable on mainnet
+		LausanneBlock:          nil,
+		BaselBlock:             nil,
+		MuirGlacierBlock:       nil,
+		BerlinBlock:            nil,
+		LondonBlock:            nil,
+		ArrowGlacierBlock:      nil,
+		GrayGlacierBlock:       nil,
+		MergeNetsplitBlock:     nil,
+		// Time-based post-Merge forks: all nil — BKC is PoSA, not beacon PoS
+		ShanghaiTime:  nil,
+		CancunTime:    nil,
+		PragueTime:    nil,
+		OsakaTime:     nil,
+		Clique: &CliqueConfig{
+			Period: 5,
+			Epoch:  200,
+			Span:   200,
+		},
+	}
+
+	// BitkubTestnetChainConfig is the chain parameters to run a node on the Bitkub Chain testnet (chainID 25925).
+	BitkubTestnetChainConfig = &ChainConfig{
+		ChainID:             big.NewInt(25925),
+		HomesteadBlock:      big.NewInt(0),
+		DAOForkBlock:        nil,
+		DAOForkSupport:      true,
+		EIP150Block:         big.NewInt(0),
+		EIP155Block:         big.NewInt(0),
+		EIP158Block:         big.NewInt(0),
+		ByzantiumBlock:      big.NewInt(0),
+		ConstantinopleBlock: big.NewInt(0),
+		PetersburgBlock:     big.NewInt(0),
+		IstanbulBlock:       big.NewInt(0),
+		// BKC forks — fill from actual testnet genesis.json
+		ErawanBlock:            nil,
+		ChaophrayaBlock:        nil,
+		ChaophrayaBangkokBlock: nil, // PoSA activation on testnet
+		LausanneBlock:          nil,
+		BaselBlock:             nil,
+		MuirGlacierBlock:       nil,
+		BerlinBlock:            nil,
+		LondonBlock:            nil,
+		ArrowGlacierBlock:      nil,
+		GrayGlacierBlock:       nil,
+		MergeNetsplitBlock:     nil,
+		ShanghaiTime:           nil,
+		CancunTime:             nil,
+		PragueTime:             nil,
+		OsakaTime:              nil,
+		Clique: &CliqueConfig{
+			Period: 5,
+			Epoch:  200,
+			Span:   200,
+		},
+	}
+
 	// AllEthashProtocolChanges contains every protocol change (EIPs) introduced
 	// and accepted by the Ethereum core developers into the Ethash consensus.
 	AllEthashProtocolChanges = &ChainConfig{
@@ -419,10 +497,20 @@ var (
 
 // NetworkNames are user friendly names to use in the chain spec banner.
 var NetworkNames = map[string]string{
-	MainnetChainConfig.ChainID.String(): "mainnet",
-	SepoliaChainConfig.ChainID.String(): "sepolia",
-	HoleskyChainConfig.ChainID.String(): "holesky",
-	HoodiChainConfig.ChainID.String():   "hoodi",
+	MainnetChainConfig.ChainID.String():        "mainnet",
+	SepoliaChainConfig.ChainID.String():        "sepolia",
+	HoleskyChainConfig.ChainID.String():        "holesky",
+	HoodiChainConfig.ChainID.String():          "hoodi",
+	BitkubMainnetChainConfig.ChainID.String():  "bitkub-mainnet",
+	BitkubTestnetChainConfig.ChainID.String():  "bitkub-testnet",
+}
+
+// BaselConfig represents the configuration for the Basel BKC hardfork.
+type BaselConfig struct {
+	Block          *big.Int       `json:"block,omitempty"`          // Block number where the fork activates
+	Period         uint64         `json:"period,omitempty"`         // New block period after the fork
+	SuperNode      common.Address `json:"superNode,omitempty"`      // SuperNode address
+	SuperNodeOwner common.Address `json:"superNodeOwner,omitempty"` // SuperNode owner address
 }
 
 // ChainConfig is the core config which determines the blockchain settings.
@@ -447,6 +535,14 @@ type ChainConfig struct {
 	ConstantinopleBlock *big.Int `json:"constantinopleBlock,omitempty"` // Constantinople switch block (nil = no fork, 0 = already activated)
 	PetersburgBlock     *big.Int `json:"petersburgBlock,omitempty"`     // Petersburg switch block (nil = same as Constantinople)
 	IstanbulBlock       *big.Int `json:"istanbulBlock,omitempty"`       // Istanbul switch block (nil = no fork, 0 = already on istanbul)
+
+	// BKC-specific hardforks (block-based)
+	ErawanBlock            *big.Int     `json:"erawanBlock,omitempty"`            // Erawan switch block — BKC EIP-1559 equivalent (nil = no fork, 0 = already on Erawan)
+	ChaophrayaBlock        *big.Int     `json:"chaophrayaBlock,omitempty"`        // Chaophraya switch block — PoSA activation on mainnet (nil = no fork)
+	ChaophrayaBangkokBlock *big.Int     `json:"chaophrayaBangkokBlock,omitempty"` // ChaophrayaBangkok switch block — PoSA activation on testnet (nil = no fork)
+	LausanneBlock          *big.Int     `json:"lausanneBlock,omitempty"`          // Lausanne switch block — BKC hardfork (nil = no fork)
+	BaselBlock             *BaselConfig `json:"baselBlock,omitempty"`             // Basel config — changes block period (nil = no fork)
+
 	MuirGlacierBlock    *big.Int `json:"muirGlacierBlock,omitempty"`    // Eip-2384 (bomb delay) switch block (nil = no fork, 0 = already activated)
 	BerlinBlock         *big.Int `json:"berlinBlock,omitempty"`         // Berlin switch block (nil = no fork, 0 = already on berlin)
 	LondonBlock         *big.Int `json:"londonBlock,omitempty"`         // London switch block (nil = no fork, 0 = already on london)
@@ -503,8 +599,11 @@ func (c EthashConfig) String() string {
 
 // CliqueConfig is the consensus engine configs for proof-of-authority based sealing.
 type CliqueConfig struct {
-	Period uint64 `json:"period"` // Number of seconds between blocks to enforce
-	Epoch  uint64 `json:"epoch"`  // Epoch length to reset votes and checkpoint
+	Period              uint64         `json:"period"`              // Number of seconds between blocks to enforce
+	Epoch               uint64         `json:"epoch"`               // Epoch length to reset votes and checkpoint
+	Span                uint64         `json:"span"`                // BKC: size of each PoSA span in blocks
+	ValidatorContract   common.Address `json:"validatorContract"`   // BKC: V1 validator-set contract address
+	ValidatorContractV2 common.Address `json:"validatorContractV2"` // BKC: V2 validator-set contract address
 }
 
 // String implements the stringer interface, returning the consensus engine details.
@@ -778,6 +877,49 @@ func (c *ChainConfig) IsIstanbul(num *big.Int) bool {
 	return isBlockForked(c.IstanbulBlock, num)
 }
 
+// IsErawan returns whether num is either equal to the Erawan fork block or greater.
+func (c *ChainConfig) IsErawan(num *big.Int) bool {
+	return isBlockForked(c.ErawanBlock, num)
+}
+
+// IsChaophraya returns whether num is either equal to the Chaophraya fork block or greater.
+func (c *ChainConfig) IsChaophraya(num *big.Int) bool {
+	return isBlockForked(c.ChaophrayaBlock, num)
+}
+
+// IsChaophrayaBangkok returns whether num is either equal to the ChaophrayaBangkok fork block or greater.
+func (c *ChainConfig) IsChaophrayaBangkok(num *big.Int) bool {
+	return isBlockForked(c.ChaophrayaBangkokBlock, num)
+}
+
+// IsLausanne returns whether num is either equal to the Lausanne fork block or greater.
+func (c *ChainConfig) IsLausanne(num *big.Int) bool {
+	return isBlockForked(c.LausanneBlock, num)
+}
+
+// IsBasel returns whether num is either equal to or greater than the Basel fork block.
+func (c *ChainConfig) IsBasel(num *big.Int) bool {
+	if c.BaselBlock != nil && c.BaselBlock.Block != nil {
+		return isBlockForked(c.BaselBlock.Block, num)
+	}
+	return false
+}
+
+// GetBlockPeriod returns the block period to use at the given block number.
+// After Basel activates with a non-zero Period, that period is returned; otherwise
+// the Clique period is used.
+func (c *ChainConfig) GetBlockPeriod(num *big.Int) uint64 {
+	if c.Clique != nil && c.IsBasel(num) {
+		if c.BaselBlock != nil && c.BaselBlock.Period > 0 {
+			return c.BaselBlock.Period
+		}
+	}
+	if c.Clique != nil {
+		return c.Clique.Period
+	}
+	return 0
+}
+
 // IsBerlin returns whether num is either equal to the Berlin fork block or greater.
 func (c *ChainConfig) IsBerlin(num *big.Int) bool {
 	return isBlockForked(c.BerlinBlock, num)
@@ -935,6 +1077,8 @@ func (c *ChainConfig) CheckConfigForkOrder() error {
 		{name: "constantinopleBlock", block: c.ConstantinopleBlock},
 		{name: "petersburgBlock", block: c.PetersburgBlock},
 		{name: "istanbulBlock", block: c.IstanbulBlock},
+		{name: "erawanBlock", block: c.ErawanBlock, optional: true},
+		{name: "chaophrayaBlock", block: c.ChaophrayaBlock, optional: true},
 		{name: "muirGlacierBlock", block: c.MuirGlacierBlock, optional: true},
 		{name: "berlinBlock", block: c.BerlinBlock},
 		{name: "londonBlock", block: c.LondonBlock},
@@ -1073,6 +1217,28 @@ func (c *ChainConfig) checkCompatible(newcfg *ChainConfig, headNumber *big.Int, 
 	}
 	if isForkBlockIncompatible(c.IstanbulBlock, newcfg.IstanbulBlock, headNumber) {
 		return newBlockCompatError("Istanbul fork block", c.IstanbulBlock, newcfg.IstanbulBlock)
+	}
+	if isForkBlockIncompatible(c.ErawanBlock, newcfg.ErawanBlock, headNumber) {
+		return newBlockCompatError("Erawan fork block", c.ErawanBlock, newcfg.ErawanBlock)
+	}
+	if isForkBlockIncompatible(c.ChaophrayaBlock, newcfg.ChaophrayaBlock, headNumber) {
+		return newBlockCompatError("Chaophraya fork block", c.ChaophrayaBlock, newcfg.ChaophrayaBlock)
+	}
+	if isForkBlockIncompatible(c.ChaophrayaBangkokBlock, newcfg.ChaophrayaBangkokBlock, headNumber) {
+		return newBlockCompatError("ChaophrayaBangkok fork block", c.ChaophrayaBangkokBlock, newcfg.ChaophrayaBangkokBlock)
+	}
+	if isForkBlockIncompatible(c.LausanneBlock, newcfg.LausanneBlock, headNumber) {
+		return newBlockCompatError("Lausanne fork block", c.LausanneBlock, newcfg.LausanneBlock)
+	}
+	var baselBlock, newBaselBlock *big.Int
+	if c.BaselBlock != nil {
+		baselBlock = c.BaselBlock.Block
+	}
+	if newcfg.BaselBlock != nil {
+		newBaselBlock = newcfg.BaselBlock.Block
+	}
+	if isForkBlockIncompatible(baselBlock, newBaselBlock, headNumber) {
+		return newBlockCompatError("Basel fork block", baselBlock, newBaselBlock)
 	}
 	if isForkBlockIncompatible(c.MuirGlacierBlock, newcfg.MuirGlacierBlock, headNumber) {
 		return newBlockCompatError("Muir Glacier fork block", c.MuirGlacierBlock, newcfg.MuirGlacierBlock)
@@ -1378,6 +1544,9 @@ type Rules struct {
 	IsHomestead, IsEIP150, IsEIP155, IsEIP158               bool
 	IsEIP2929, IsEIP4762                                    bool
 	IsByzantium, IsConstantinople, IsPetersburg, IsIstanbul bool
+	// BKC-specific fork rules
+	IsErawan, IsChaophraya, IsChaophrayaBangkok             bool
+	IsLausanne, IsBasel                                     bool
 	IsBerlin, IsLondon                                      bool
 	IsMerge, IsShanghai, IsCancun, IsPrague, IsOsaka        bool
 	IsAmsterdam, IsUBT                                      bool
@@ -1389,24 +1558,29 @@ func (c *ChainConfig) Rules(num *big.Int, isMerge bool, timestamp uint64) Rules 
 	isMerge = isMerge && c.IsLondon(num)
 	isUBT := isMerge && c.IsUBT(num, timestamp)
 	return Rules{
-		IsHomestead:      c.IsHomestead(num),
-		IsEIP150:         c.IsEIP150(num),
-		IsEIP155:         c.IsEIP155(num),
-		IsEIP158:         c.IsEIP158(num),
-		IsByzantium:      c.IsByzantium(num),
-		IsConstantinople: c.IsConstantinople(num),
-		IsPetersburg:     c.IsPetersburg(num),
-		IsIstanbul:       c.IsIstanbul(num),
-		IsBerlin:         c.IsBerlin(num),
-		IsEIP2929:        c.IsBerlin(num) && !isUBT,
-		IsLondon:         c.IsLondon(num),
-		IsMerge:          isMerge,
-		IsShanghai:       isMerge && c.IsShanghai(num, timestamp),
-		IsCancun:         isMerge && c.IsCancun(num, timestamp),
-		IsPrague:         isMerge && c.IsPrague(num, timestamp),
-		IsOsaka:          isMerge && c.IsOsaka(num, timestamp),
-		IsAmsterdam:      isMerge && c.IsAmsterdam(num, timestamp),
-		IsUBT:            isUBT,
-		IsEIP4762:        isUBT,
+		IsHomestead:         c.IsHomestead(num),
+		IsEIP150:            c.IsEIP150(num),
+		IsEIP155:            c.IsEIP155(num),
+		IsEIP158:            c.IsEIP158(num),
+		IsByzantium:         c.IsByzantium(num),
+		IsConstantinople:    c.IsConstantinople(num),
+		IsPetersburg:        c.IsPetersburg(num),
+		IsIstanbul:          c.IsIstanbul(num),
+		IsErawan:            c.IsErawan(num),
+		IsChaophraya:        c.IsChaophraya(num),
+		IsChaophrayaBangkok: c.IsChaophrayaBangkok(num),
+		IsLausanne:          c.IsLausanne(num),
+		IsBasel:             c.IsBasel(num),
+		IsBerlin:            c.IsBerlin(num),
+		IsEIP2929:           c.IsBerlin(num) && !isUBT,
+		IsLondon:            c.IsLondon(num),
+		IsMerge:             isMerge,
+		IsShanghai:          isMerge && c.IsShanghai(num, timestamp),
+		IsCancun:            isMerge && c.IsCancun(num, timestamp),
+		IsPrague:            isMerge && c.IsPrague(num, timestamp),
+		IsOsaka:             isMerge && c.IsOsaka(num, timestamp),
+		IsAmsterdam:         isMerge && c.IsAmsterdam(num, timestamp),
+		IsUBT:               isUBT,
+		IsEIP4762:           isUBT,
 	}
 }

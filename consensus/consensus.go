@@ -28,6 +28,13 @@ import (
 	"github.com/ethereum/go-ethereum/params"
 )
 
+var (
+	// SystemAddress is the BKC sentinel address where all transaction fees are
+	// accumulated when Chaophraya is active. At the end of each block Clique
+	// distributes this balance to the StakeManager contract.
+	SystemAddress = common.HexToAddress("0xffffFFFfFFffffffffffffffFfFFFfffFFFfFFfE")
+)
+
 // ChainHeaderReader defines a small collection of methods needed to access the local
 // blockchain during header verification.
 type ChainHeaderReader interface {
@@ -111,4 +118,17 @@ type Engine interface {
 
 	// Close terminates any background threads maintained by the consensus engine.
 	Close() error
+}
+
+// PoSA is the BKC extension of Engine that exposes system-transaction helpers
+// needed by the state processor and miner during Chaophraya-active blocks.
+type PoSA interface {
+	Engine
+
+	// IsSystemTransaction returns true if the given tx is a zero-gas coinbase→system-contract
+	// transaction injected by the engine (stake reward, slash, span-commit).
+	IsSystemTransaction(tx *types.Transaction, header *types.Header, chain ChainHeaderReader) (bool, error)
+
+	// IsInturn reports whether the given signer should produce the current header in-turn.
+	IsInturn(chain ChainHeaderReader, header *types.Header, signer common.Address) bool
 }
