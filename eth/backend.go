@@ -586,6 +586,9 @@ func (s *Ethereum) Stop() error {
 	s.dropper.Stop()
 	s.handler.Stop()
 
+	// Stop clique sealing loop if active.
+	s.miner.Stop()
+
 	// Then stop everything else.
 	ch := make(chan struct{})
 	s.closeFilterMaps <- ch

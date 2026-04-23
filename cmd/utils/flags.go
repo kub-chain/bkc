@@ -37,6 +37,8 @@ import (
 	"github.com/ethereum/go-ethereum/accounts/keystore"
 	bparams "github.com/ethereum/go-ethereum/beacon/params"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus/beacon"
+	"github.com/ethereum/go-ethereum/consensus/clique"
 	"github.com/ethereum/go-ethereum/common/fdlimit"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core"
@@ -2541,4 +2543,65 @@ func MakeTrieDatabase(ctx *cli.Context, stack *node.Node, disk ethdb.Database, p
 	pathConfig.JournalDirectory = stack.ResolvePath("triedb")
 	config.PathDB = &pathConfig
 	return triedb.NewDatabase(disk, config)
+}
+
+// SetupCliqueMining unlocks the etherbase account, wires the signing callback
+// into the clique engine, and starts the sealing loop. It must be called after
+// RegisterEthService and before the node is started.
+//
+// Required flags: --mine, --miner.etherbase, --password
+func SetupCliqueMining(ctx *cli.Context, stack *node.Node, eth *eth.Ethereum) {
+	// Parse etherbase address.
+	etherbaseStr := ctx.String(MinerEtherbaseFlag.Name)
+	if etherbaseStr == "" {
+		Fatalf("Clique mining requires --miner.etherbase to be set")
+	}
+	etherbase := common.HexToAddress(etherbaseStr)
+
+	// Read password file.
+	passwordPath := ctx.Path(PasswordFileFlag.Name)
+	if passwordPath == "" {
+		Fatalf("Clique mining requires --password to be set")
+	}
+	rawPw, err := os.ReadFile(passwordPath)
+	if err != nil {
+		Fatalf("Failed to read password file: %v", err)
+	}
+	lines := strings.Split(string(rawPw), "\n")
+	passphrase := strings.TrimRight(lines[0], "\r")
+
+	// Unlock the keystore account.
+	var ks *keystore.KeyStore
+	if backends := stack.AccountManager().Backends(keystore.KeyStoreType); len(backends) > 0 {
+		ks = backends[0].(*keystore.KeyStore)
+	}
+	if ks == nil {
+		Fatalf("Clique mining: keystore not available")
+	}
+	account := accounts.Account{Address: etherbase}
+	if err := ks.Unlock(account, passphrase); err != nil {
+		Fatalf("Clique mining: failed to unlock account %s: %v", etherbase.Hex(), err)
+	}
+
+	// Find the wallet so we can obtain the SignData callback.
+	wallet, err := stack.AccountManager().Find(account)
+	if err != nil {
+		Fatalf("Clique mining: account %s not found in wallet: %v", etherbase.Hex(), err)
+	}
+
+	// Unwrap beacon → clique and inject the signer.
+	beaconEngine, ok := eth.Engine().(*beacon.Beacon)
+	if !ok {
+		Fatalf("Clique mining: consensus engine is not beacon-wrapped (got %T)", eth.Engine())
+	}
+	cliqueEngine, ok := beaconEngine.InnerEngine().(*clique.Clique)
+	if !ok {
+		Fatalf("Clique mining: inner engine is not clique (got %T)", beaconEngine.InnerEngine())
+	}
+	cliqueEngine.Authorize(etherbase, wallet.SignData)
+
+	// Set the coinbase and start the sealing loop.
+	eth.Miner().SetCoinbase(etherbase)
+	eth.Miner().Start()
+	log.Info("Clique mining started", "etherbase", etherbase)
 }

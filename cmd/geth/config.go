@@ -307,6 +307,11 @@ func makeFullNode(ctx *cli.Context) *node.Node {
 		blsyncer := blsync.NewClient(utils.MakeBeaconLightConfig(ctx))
 		blsyncer.SetEngineRPC(rpc.DialInProc(srv))
 		stack.RegisterLifecycle(blsyncer)
+	} else if ctx.Bool(utils.MiningEnabledFlag.Name) {
+		// Clique mining mode: wire up the sealing loop directly.
+		// The engine API is intentionally NOT registered so that no external CL
+		// or SimulatedBeacon can interfere with clique block production.
+		utils.SetupCliqueMining(ctx, stack, eth)
 	} else {
 		// Launch the engine API for interacting with external consensus client.
 		err := catalyst.Register(stack, eth)

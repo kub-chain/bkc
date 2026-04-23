@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"math/big"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -76,6 +77,14 @@ type Miner struct {
 	chain       *core.BlockChain
 	pending     *pending
 	pendingMu   sync.Mutex // Lock protects the pending block
+
+	// Clique sealing fields
+	coinbase   common.Address
+	coinbaseMu sync.RWMutex
+	mining     atomic.Bool
+	stopFn     context.CancelFunc
+	exitCh     chan struct{}
+	resultCh   chan *types.Block
 }
 
 // New creates a new miner with provided config.
@@ -138,6 +147,42 @@ func (miner *Miner) SetGasTip(tip *big.Int) error {
 // BuildPayload builds the payload according to the provided parameters.
 func (miner *Miner) BuildPayload(ctx context.Context, args *BuildPayloadArgs, witness bool) (*Payload, error) {
 	return miner.buildPayload(ctx, args, witness)
+}
+
+// SetCoinbase sets the address that will be used as the fee recipient when
+// building clique-sealed blocks.
+func (miner *Miner) SetCoinbase(addr common.Address) {
+	miner.coinbaseMu.Lock()
+	miner.coinbase = addr
+	miner.coinbaseMu.Unlock()
+}
+
+// Start begins the clique sealing loop. It is idempotent: calling Start when
+// already mining has no effect.
+func (miner *Miner) Start() {
+	if !miner.mining.CompareAndSwap(false, true) {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	miner.stopFn = cancel
+	miner.exitCh = make(chan struct{})
+	miner.resultCh = make(chan *types.Block, 1)
+
+	go miner.resultLoop(ctx)
+	go miner.mainLoop(ctx)
+}
+
+// Stop halts the clique sealing loop and waits for it to finish.
+func (miner *Miner) Stop() {
+	if !miner.mining.CompareAndSwap(true, false) {
+		return
+	}
+	if miner.stopFn != nil {
+		miner.stopFn()
+	}
+	if miner.exitCh != nil {
+		<-miner.exitCh
+	}
 }
 
 // getPending retrieves the pending block based on the current head block.
