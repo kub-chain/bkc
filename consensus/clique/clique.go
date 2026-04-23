@@ -48,9 +48,9 @@ import (
 )
 
 const (
-	checkpointInterval = 1024            // Number of blocks after which to save the vote snapshot to the database
-	inmemorySnapshots  = 128             // Number of recent vote snapshots to keep in memory
-	inmemorySignatures = 4096            // Number of recent block signatures to keep in memory
+	checkpointInterval = 1024                   // Number of blocks after which to save the vote snapshot to the database
+	inmemorySnapshots  = 128                    // Number of recent vote snapshots to keep in memory
+	inmemorySignatures = 4096                   // Number of recent block signatures to keep in memory
 	wiggleTime         = 500 * time.Millisecond // Random delay for out-of-turn signers
 )
 
@@ -255,10 +255,21 @@ func (c *Clique) verifyHeader(chain consensus.ChainHeaderReader, header *types.H
 	if header.Time > uint64(time.Now().Unix()) {
 		return consensus.ErrFutureBlock
 	}
-	// Checkpoint blocks need to enforce zero beneficiary
+	// Checkpoint blocks need to enforce zero beneficiary.
+	// Post-Erawan votes are carried in MixDigest, not Coinbase.
 	checkpoint := (number % c.config.Epoch) == 0
-	if checkpoint && header.Coinbase != (common.Address{}) {
-		return errInvalidCheckpointBeneficiary
+	if chain.Config().IsErawan(header.Number) {
+		if checkpoint && getVoteAddr(chain.Config(), header) != (common.Address{}) {
+			return errInvalidCheckpointBeneficiary
+		}
+	} else {
+		if checkpoint && header.Coinbase != (common.Address{}) {
+			return errInvalidCheckpointBeneficiary
+		}
+		// MixDigest must be zero pre-Erawan (no fork protection used).
+		if header.MixDigest != (common.Hash{}) {
+			return errInvalidMixDigest
+		}
 	}
 	// Nonces must be 0x00..0 or 0xff..f, zeroes enforced on checkpoints
 	if !bytes.Equal(header.Nonce[:], nonceAuthVote) && !bytes.Equal(header.Nonce[:], nonceDropVote) {
@@ -281,10 +292,6 @@ func (c *Clique) verifyHeader(chain consensus.ChainHeaderReader, header *types.H
 	}
 	if checkpoint && signersBytes%common.AddressLength != 0 {
 		return errInvalidCheckpointSigners
-	}
-	// Ensure that the mix digest is zero as we don't have fork protection currently
-	if header.MixDigest != (common.Hash{}) {
-		return errInvalidMixDigest
 	}
 	// Ensure that the block doesn't contain any uncles which are meaningless in PoA
 	if header.UncleHash != uncleHash {
@@ -449,7 +456,7 @@ func (c *Clique) snapshot(chain consensus.ChainHeaderReader, number uint64, hash
 	for i := 0; i < len(headers)/2; i++ {
 		headers[i], headers[len(headers)-1-i] = headers[len(headers)-1-i], headers[i]
 	}
-	snap, err := snap.apply(headers)
+	snap, err := snap.apply(chain.Config(), headers)
 	if err != nil {
 		return nil, err
 	}
@@ -516,8 +523,12 @@ func (c *Clique) verifySeal(snap *Snapshot, header *types.Header, parents []*typ
 // Prepare implements consensus.Engine, preparing all the consensus fields of the
 // header for running the transactions on top.
 func (c *Clique) Prepare(chain consensus.ChainHeaderReader, header *types.Header) error {
-	// If the block isn't a checkpoint, cast a random vote (good enough for now)
-	header.Coinbase = common.Address{}
+	// If the block isn't a checkpoint, cast a random vote (good enough for now).
+	// Pre-Erawan: zero the Coinbase so a vote can be placed there.
+	// Post-Erawan: leave Coinbase as-is (it carries the fee recipient); votes go into MixDigest.
+	if !chain.Config().IsErawan(header.Number) {
+		header.Coinbase = common.Address{}
+	}
 	header.Nonce = types.BlockNonce{}
 
 	number := header.Number.Uint64()
@@ -535,10 +546,17 @@ func (c *Clique) Prepare(chain consensus.ChainHeaderReader, header *types.Header
 				addresses = append(addresses, address)
 			}
 		}
-		// If there's pending proposals, cast a vote on them
+		// If there's pending proposals, cast a vote on them.
+		// Post-Erawan: encode the vote address in MixDigest (Coinbase is the fee recipient).
+		// Pre-Erawan: encode the vote address in Coinbase.
 		if len(addresses) > 0 {
-			header.Coinbase = addresses[rand.Intn(len(addresses))]
-			if c.proposals[header.Coinbase] {
+			addr := addresses[rand.Intn(len(addresses))]
+			if chain.Config().IsErawan(header.Number) {
+				header.MixDigest = common.BytesToHash(addr.Bytes())
+			} else {
+				header.Coinbase = addr
+			}
+			if c.proposals[addr] {
 				copy(header.Nonce[:], nonceAuthVote)
 			} else {
 				copy(header.Nonce[:], nonceDropVote)
@@ -566,8 +584,11 @@ func (c *Clique) Prepare(chain consensus.ChainHeaderReader, header *types.Header
 	}
 	header.Extra = append(header.Extra, make([]byte, extraSeal)...)
 
-	// Mix digest is reserved for now, set to empty
-	header.MixDigest = common.Hash{}
+	// Pre-Erawan: MixDigest is reserved and must be zero.
+	// Post-Erawan: MixDigest may carry a vote address; don't clear it here.
+	if !chain.Config().IsErawan(header.Number) {
+		header.MixDigest = common.Hash{}
+	}
 
 	// Ensure the timestamp has the correct delay
 	parent := chain.GetHeader(header.ParentHash, number-1)
@@ -733,6 +754,20 @@ func CliqueRLP(header *types.Header) []byte {
 	b := new(bytes.Buffer)
 	encodeSigHeader(b, header)
 	return b.Bytes()
+}
+
+// getVoteAddr returns the address being voted on in a header.
+// Post-Erawan the vote address is packed into MixDigest (right-aligned, 20 bytes).
+// Pre-Erawan it lives in Coinbase.
+func getVoteAddr(chainConfig *params.ChainConfig, header *types.Header) common.Address {
+	if chainConfig.IsErawan(header.Number) {
+		if big.NewInt(0).SetBytes(header.MixDigest[(common.HashLength-common.AddressLength):(common.HashLength-common.AddressLength)]).Cmp(common.Big0) == 0 {
+			return common.BytesToAddress(header.MixDigest[(common.HashLength - common.AddressLength):])
+		}
+		return common.Address{}
+	} else {
+		return header.Coinbase
+	}
 }
 
 func encodeSigHeader(w io.Writer, header *types.Header) {

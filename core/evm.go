@@ -48,9 +48,15 @@ func NewEVMBlockContext(header *types.Header, chain ChainContext, author *common
 		slotNum     uint64
 	)
 
-	// If we don't have an explicit author (i.e. not mining), extract from the header
+	// If we don't have an explicit author (i.e. not mining), extract from the header.
+	// Post-Erawan, block.Coinbase is the authoritative beneficiary (PoSA); pre-Erawan
+	// we recover it from the clique seal signature.
 	if author == nil {
-		beneficiary, _ = chain.Engine().Author(header) // Ignore error, we're past header validation
+		if chain.Config().IsErawan(header.Number) {
+			beneficiary = header.Coinbase
+		} else {
+			beneficiary, _ = chain.Engine().Author(header) // Ignore error, we're past header validation
+		}
 	} else {
 		beneficiary = *author
 	}
