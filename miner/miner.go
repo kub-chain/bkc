@@ -32,6 +32,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/txpool"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/params"
 )
 
@@ -158,10 +159,15 @@ func (miner *Miner) SetCoinbase(addr common.Address) {
 }
 
 // Start begins the clique sealing loop. It is idempotent: calling Start when
-// already mining has no effect.
-func (miner *Miner) Start() {
+// already mining returns nil without side effects. Returning error allows
+// *Miner to satisfy node.Lifecycle so it can be registered directly with
+// stack.RegisterLifecycle.
+func (miner *Miner) Start() error {
+	// CompareAndSwap(false→true) atomically sets mining=true only if it was
+	// false. If another goroutine already set it to true, the swap fails and
+	// we return immediately — making Start safe to call multiple times.
 	if !miner.mining.CompareAndSwap(false, true) {
-		return
+		return nil
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	miner.stopFn = cancel
@@ -170,12 +176,13 @@ func (miner *Miner) Start() {
 
 	go miner.resultLoop(ctx)
 	go miner.mainLoop(ctx)
+	return nil
 }
 
 // Stop halts the clique sealing loop and waits for it to finish.
-func (miner *Miner) Stop() {
+func (miner *Miner) Stop() error {
 	if !miner.mining.CompareAndSwap(true, false) {
-		return
+		return nil
 	}
 	if miner.stopFn != nil {
 		miner.stopFn()
@@ -183,6 +190,7 @@ func (miner *Miner) Stop() {
 	if miner.exitCh != nil {
 		<-miner.exitCh
 	}
+	return nil
 }
 
 // getPending retrieves the pending block based on the current head block.
@@ -218,4 +226,131 @@ func (miner *Miner) getPending() *newPayloadResult {
 	}
 	miner.pending.update(header.Hash(), ret)
 	return ret
+}
+
+// The functions below restore the clique block-production loop that upstream
+// geth v1.17 removed after The Merge. Post-merge geth assumes an external
+// Consensus Layer drives block production via the Engine API; for BKC's
+// pre-merge clique chain (TTD = MaxUint64) there is no CL, so we need this loop
+// to seal blocks locally. mainLoop, commitWork, and resultLoop replace the
+// legacy worker goroutine that was stripped from the upstream codebase.
+
+// mainLoop is the clique sealing goroutine. It subscribes to chain head events
+// and triggers a new commitWork on each new head (reorgs included). It exits
+// when ctx is cancelled.
+func (miner *Miner) mainLoop(ctx context.Context) {
+	defer close(miner.exitCh)
+
+	chainHeadCh := make(chan core.ChainHeadEvent, 2)
+	sub := miner.chain.SubscribeChainHeadEvent(chainHeadCh)
+	defer sub.Unsubscribe()
+
+	// Track how to cancel the currently-pending Seal goroutine.
+	var cancelSeal func()
+	stopPending := func() {
+		if cancelSeal != nil {
+			cancelSeal()
+			cancelSeal = nil
+		}
+	}
+
+	// Kick off the first sealing attempt right away.
+	cancelSeal = miner.commitWork(ctx)
+
+	for {
+		select {
+		case <-ctx.Done():
+			stopPending()
+			return
+
+		case <-sub.Err():
+			stopPending()
+			return
+
+		case <-chainHeadCh:
+			// New head arrived (could be our own sealed block or an external one).
+			// Cancel any in-flight Seal for the old head and start fresh.
+			stopPending()
+			cancelSeal = miner.commitWork(ctx)
+		}
+	}
+}
+
+// commitWork builds one clique block on top of the current head and hands it
+// to engine.Seal. It returns a cancel func that aborts the in-flight Seal
+// goroutine (safe to call multiple times).
+func (miner *Miner) commitWork(ctx context.Context) (cancel func()) {
+	miner.coinbaseMu.RLock()
+	coinbase := miner.coinbase
+	miner.coinbaseMu.RUnlock()
+
+	if coinbase == (common.Address{}) {
+		log.Warn("Clique mining: coinbase not set, skipping")
+		return func() {}
+	}
+
+	head := miner.chain.CurrentHeader()
+	timestamp := uint64(time.Now().Unix())
+	if head.Time >= timestamp {
+		timestamp = head.Time + 1
+	}
+
+	result := miner.generateWork(ctx, &generateParams{
+		timestamp:  timestamp,
+		forceTime:  false,
+		parentHash: head.Hash(),
+		coinbase:   coinbase,
+		random:     common.Hash{},
+		noTxs:      false,
+	}, false)
+
+	if result.err != nil {
+		log.Error("Clique: failed to build sealing block", "err", result.err)
+		return func() {}
+	}
+
+	// stopCh is closed to abort the Seal goroutine.
+	stopCh := make(chan struct{})
+	var once sync.Once
+	safeStop := func() { once.Do(func() { close(stopCh) }) }
+
+	// Also abort if the parent context is done.
+	go func() {
+		select {
+		case <-ctx.Done():
+			safeStop()
+		case <-stopCh:
+		}
+	}()
+
+	if err := miner.engine.Seal(miner.chain, result.block, miner.resultCh, stopCh); err != nil {
+		log.Error("Clique: engine.Seal failed", "err", err)
+		safeStop()
+		return func() {}
+	}
+	return safeStop
+}
+
+// resultLoop receives sealed blocks from the sealing engine and inserts them
+// into the canonical chain. It exits when ctx is cancelled.
+func (miner *Miner) resultLoop(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+
+		case block, ok := <-miner.resultCh:
+			if !ok || block == nil {
+				continue
+			}
+			if _, err := miner.chain.InsertChain(types.Blocks{block}); err != nil {
+				log.Error("Clique: failed to insert sealed block",
+					"number", block.Number(), "hash", block.Hash(), "err", err)
+			} else {
+				log.Info("Clique: sealed new block",
+					"number", block.Number(), "hash", block.Hash(),
+					"txs", len(block.Transactions()), "elapsed", common.PrettyDuration(time.Since(time.Unix(int64(block.Time()), 0))))
+			}
+		}
+	}
 }

@@ -2545,9 +2545,10 @@ func MakeTrieDatabase(ctx *cli.Context, stack *node.Node, disk ethdb.Database, p
 	return triedb.NewDatabase(disk, config)
 }
 
-// SetupCliqueMining unlocks the etherbase account, wires the signing callback
-// into the clique engine, and starts the sealing loop. It must be called after
-// RegisterEthService and before the node is started.
+// SetupCliqueMining unlocks the etherbase account and wires the signing
+// callback into the clique engine. It does NOT start the sealing loop — the
+// caller is expected to register eth.Miner() with stack.RegisterLifecycle so
+// the loop starts/stops within the node's managed lifecycle.
 //
 // Required flags: --mine, --miner.etherbase, --password
 func SetupCliqueMining(ctx *cli.Context, stack *node.Node, eth *eth.Ethereum) {
@@ -2599,9 +2600,6 @@ func SetupCliqueMining(ctx *cli.Context, stack *node.Node, eth *eth.Ethereum) {
 		Fatalf("Clique mining: inner engine is not clique (got %T)", beaconEngine.InnerEngine())
 	}
 	cliqueEngine.Authorize(etherbase, wallet.SignData)
-
-	// Set the coinbase and start the sealing loop.
 	eth.Miner().SetCoinbase(etherbase)
-	eth.Miner().Start()
-	log.Info("Clique mining started", "etherbase", etherbase)
+	log.Info("Clique mining configured", "etherbase", etherbase)
 }
