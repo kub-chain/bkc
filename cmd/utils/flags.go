@@ -2598,7 +2598,7 @@ func SetupCliqueMining(ctx *cli.Context, stack *node.Node, eth *eth.Ethereum) {
 	if !ok {
 		Fatalf("Clique mining: inner engine is not clique (got %T)", beaconEngine.InnerEngine())
 	}
-	cliqueEngine.Authorize(etherbase, wallet.SignData)
+	cliqueEngine.Authorize(etherbase, wallet.SignData, nil)
 
 	// Set the coinbase and start the sealing loop.
 	eth.Miner().SetCoinbase(etherbase)
