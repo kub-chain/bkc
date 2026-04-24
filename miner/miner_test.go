@@ -153,7 +153,7 @@ func createMiner(t *testing.T) *Miner {
 		t.Fatalf("can't create new chain config: %v", err)
 	}
 	// Create consensus engine
-	engine := clique.New(chainConfig.Clique, chainDB)
+	engine := clique.New(chainConfig, chainDB, nil)
 	// Create Ethereum backend
 	bc, err := core.NewBlockChain(chainDB, genesis, engine, nil)
 	if err != nil {
