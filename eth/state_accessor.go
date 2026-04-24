@@ -23,9 +23,11 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/state"
+	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/eth/tracers"
@@ -267,6 +269,18 @@ func (eth *Ethereum) stateAtTransaction(ctx context.Context, block *types.Block,
 		msg, _ := core.TransactionToMessage(tx, signer, block.BaseFee())
 
 		// Not yet the searched for transaction, execute on top of the current state
+		if eth.blockchain.Config().ChaophrayaBlock != nil && eth.blockchain.Config().IsChaophraya(block.Header().Number) {
+			if posa, ok := eth.Engine().(consensus.PoSA); ok {
+				isSystem, _ := posa.IsSystemTransaction(tx, block.Header(), eth.BlockChain())
+				if msg.From == context.Coinbase && isSystem {
+					balance := statedb.GetBalance(consensus.SystemAddress)
+					if balance.Sign() > 0 {
+						statedb.SubBalance(consensus.SystemAddress, balance, tracing.BalanceChangeUnspecified)
+						statedb.AddBalance(context.Coinbase, balance, tracing.BalanceIncreaseRewardTransactionFee)
+					}
+				}
+			}
+		}
 		statedb.SetTxContext(tx.Hash(), idx)
 		if _, err := core.ApplyMessage(evm, msg, nil); err != nil {
 			return nil, vm.BlockContext{}, nil, nil, fmt.Errorf("transaction %#x failed: %v", tx.Hash(), err)

@@ -20,11 +20,14 @@ import (
 	"bytes"
 	"encoding/json"
 	"maps"
+	"math/big"
 	"slices"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/lru"
+	"github.com/ethereum/go-ethereum/consensus/clique/ctypes"
+	"github.com/ethereum/go-ethereum/consensus/clique/utils"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethdb"
@@ -52,29 +55,32 @@ type sigLRU = lru.Cache[common.Hash, common.Address]
 
 // Snapshot is the state of the authorization voting at a given point in time.
 type Snapshot struct {
-	config   *params.CliqueConfig // Consensus engine parameters to fine tune behavior
-	sigcache *sigLRU              // Cache of recent block signatures to speed up ecrecover
+	config   *params.ChainConfig // Consensus engine configuration parameters
+	sigcache *sigLRU             // Cache of recent block signatures to speed up ecrecover
 
-	Number  uint64                      `json:"number"`  // Block number where the snapshot was created
-	Hash    common.Hash                 `json:"hash"`    // Block hash where the snapshot was created
-	Signers map[common.Address]struct{} `json:"signers"` // Set of authorized signers at this moment
-	Recents map[uint64]common.Address   `json:"recents"` // Set of recent signers for spam protections
-	Votes   []*Vote                     `json:"votes"`   // List of votes cast in chronological order
-	Tally   map[common.Address]Tally    `json:"tally"`   // Current vote tally to avoid recalculating
+	Number          uint64                      `json:"number"`          // Block number where the snapshot was created
+	Hash            common.Hash                 `json:"hash"`            // Block hash where the snapshot was created
+	Signers         map[common.Address]struct{} `json:"signers"`         // Set of authorized signers at this moment
+	Validators      []common.Address            `json:"validators"`      // Ordered validator list (PoSA)
+	Recents         map[uint64]common.Address   `json:"recents"`         // Set of recent signers for spam protections
+	Votes           []*Vote                     `json:"votes"`           // List of votes cast in chronological order
+	Tally           map[common.Address]Tally    `json:"tally"`           // Current vote tally to avoid recalculating
+	SystemContracts ctypes.SystemContracts      `json:"systemContracts"` // System contract addresses
 }
 
 // newSnapshot creates a new snapshot with the specified startup parameters. This
 // method does not initialize the set of recent signers, so only ever use if for
 // the genesis block.
-func newSnapshot(config *params.CliqueConfig, sigcache *sigLRU, number uint64, hash common.Hash, signers []common.Address) *Snapshot {
+func newSnapshot(config *params.ChainConfig, sigcache *sigLRU, number uint64, hash common.Hash, signers []common.Address) *Snapshot {
 	snap := &Snapshot{
-		config:   config,
-		sigcache: sigcache,
-		Number:   number,
-		Hash:     hash,
-		Signers:  make(map[common.Address]struct{}),
-		Recents:  make(map[uint64]common.Address),
-		Tally:    make(map[common.Address]Tally),
+		config:     config,
+		sigcache:   sigcache,
+		Number:     number,
+		Hash:       hash,
+		Signers:    make(map[common.Address]struct{}),
+		Validators: make([]common.Address, 0),
+		Recents:    make(map[uint64]common.Address),
+		Tally:      make(map[common.Address]Tally),
 	}
 	for _, signer := range signers {
 		snap.Signers[signer] = struct{}{}
@@ -83,7 +89,7 @@ func newSnapshot(config *params.CliqueConfig, sigcache *sigLRU, number uint64, h
 }
 
 // loadSnapshot loads an existing snapshot from the database.
-func loadSnapshot(config *params.CliqueConfig, sigcache *sigLRU, db ethdb.Database, hash common.Hash) (*Snapshot, error) {
+func loadSnapshot(config *params.ChainConfig, sigcache *sigLRU, db ethdb.Database, hash common.Hash) (*Snapshot, error) {
 	blob, err := db.Get(append(rawdb.CliqueSnapshotPrefix, hash[:]...))
 	if err != nil {
 		return nil, err
@@ -109,16 +115,19 @@ func (s *Snapshot) store(db ethdb.Database) error {
 
 // copy creates a deep copy of the snapshot, though not the individual votes.
 func (s *Snapshot) copy() *Snapshot {
-	return &Snapshot{
-		config:   s.config,
-		sigcache: s.sigcache,
-		Number:   s.Number,
-		Hash:     s.Hash,
-		Signers:  maps.Clone(s.Signers),
-		Recents:  maps.Clone(s.Recents),
-		Votes:    slices.Clone(s.Votes),
-		Tally:    maps.Clone(s.Tally),
+	cpy := &Snapshot{
+		config:          s.config,
+		sigcache:        s.sigcache,
+		Number:          s.Number,
+		Hash:            s.Hash,
+		Signers:         maps.Clone(s.Signers),
+		Validators:      slices.Clone(s.Validators),
+		Recents:         maps.Clone(s.Recents),
+		Votes:           slices.Clone(s.Votes),
+		Tally:           maps.Clone(s.Tally),
+		SystemContracts: s.SystemContracts,
 	}
+	return cpy
 }
 
 // validVote returns whether it makes sense to cast the specified vote in the
@@ -167,7 +176,7 @@ func (s *Snapshot) uncast(address common.Address, authorize bool) bool {
 
 // apply creates a new authorization snapshot by applying the given headers to
 // the original one.
-func (s *Snapshot) apply(headers []*types.Header) (*Snapshot, error) {
+func (s *Snapshot) apply(chainConfig *params.ChainConfig, headers []*types.Header) (*Snapshot, error) {
 	// Allow passing in no headers for cleaner code
 	if len(headers) == 0 {
 		return s, nil
@@ -191,7 +200,7 @@ func (s *Snapshot) apply(headers []*types.Header) (*Snapshot, error) {
 	for i, header := range headers {
 		// Remove any votes on checkpoint blocks
 		number := header.Number.Uint64()
-		if number%s.config.Epoch == 0 {
+		if number%s.config.Clique.Epoch == 0 {
 			snap.Votes = nil
 			snap.Tally = make(map[common.Address]Tally)
 		}
@@ -204,78 +213,132 @@ func (s *Snapshot) apply(headers []*types.Header) (*Snapshot, error) {
 		if err != nil {
 			return nil, err
 		}
-		if _, ok := snap.Signers[signer]; !ok {
-			return nil, errUnauthorizedSigner
-		}
-		for _, recent := range snap.Recents {
-			if recent == signer {
-				return nil, errRecentlySigned
+
+		// Pre-Chaophraya: enforce authorized-signer and recency checks
+		if !chainConfig.IsChaophraya(header.Number) {
+			if _, ok := snap.Signers[signer]; !ok {
+				return nil, errUnauthorizedSigner
+			}
+			for _, recent := range snap.Recents {
+				if recent == signer {
+					return nil, errRecentlySigned
+				}
 			}
 		}
+
+		if s.config.IsChaophraya(header.Number) && (s.config.IsBasel(header.Number) && header.Number.Cmp(s.config.BaselBlock.Block) == 0) {
+			if _, ok := snap.Signers[signer]; !ok && signer != snap.SystemContracts.OfficialNode {
+				return nil, errUnauthorizedSigner
+			}
+		}
+
+		// Chaophraya validator set update at span boundaries
+		if isNextBlockPoS(chainConfig, header.Number) && number > 0 && needToUpdateValidatorList(chainConfig, header.Number) {
+			posBytes := header.Extra[extraVanity : len(header.Extra)-extraSeal]
+			if len(posBytes) >= contractBytesLength {
+				validatorBytes := posBytes[:len(posBytes)-contractBytesLength]
+				addressBytes := posBytes[len(posBytes)-contractBytesLength:]
+
+				newValArr, err := utils.ParseValidatorsAndPower(validatorBytes)
+				if err != nil {
+					return nil, err
+				}
+				contracts, err := ParseAddressBytes(addressBytes)
+				if err != nil {
+					log.Error("failed to parse contract addresses", "err", err)
+				}
+
+				newVals := make(map[common.Address]struct{}, len(newValArr))
+				validators := make([]common.Address, 0, len(newValArr))
+				for _, val := range newValArr {
+					newVals[val.Address] = struct{}{}
+					validators = append(validators, val.Address)
+				}
+
+				oldLimit := len(snap.Signers)/2 + 1
+				newLimit := len(newVals)/2 + 1
+				if newLimit < oldLimit {
+					for j := 0; j < oldLimit-newLimit; j++ {
+						delete(snap.Recents, number-uint64(newLimit)-uint64(j))
+					}
+				}
+
+				snap.Signers = newVals
+				snap.Validators = validators
+				if contracts != nil && len(contracts) >= 3 {
+					snap.SystemContracts.StakeManager = *contracts[0]
+					snap.SystemContracts.SlashManager = *contracts[1]
+					snap.SystemContracts.OfficialNode = *contracts[2]
+				}
+			} else {
+				log.Error("span boundary block has too little extra data", "number", number, "len", len(posBytes))
+			}
+		}
+
 		snap.Recents[number] = signer
 
-		// Header authorized, discard any previous votes from the signer
-		for i, vote := range snap.Votes {
-			if vote.Signer == signer && vote.Address == header.Coinbase {
-				// Uncast the vote from the cached tally
-				snap.uncast(vote.Address, vote.Authorize)
+		// Pre-Chaophraya only: process votes
+		if !chainConfig.IsChaophraya(header.Number) {
+			// Post-Erawan: vote target is in MixDigest; pre-Erawan: it's in Coinbase.
+			voteAddr := getVoteAddr(chainConfig, header)
 
-				// Uncast the vote from the chronological list
-				snap.Votes = append(snap.Votes[:i], snap.Votes[i+1:]...)
-				break // only one vote allowed
-			}
-		}
-		// Tally up the new vote from the signer
-		var authorize bool
-		switch {
-		case bytes.Equal(header.Nonce[:], nonceAuthVote):
-			authorize = true
-		case bytes.Equal(header.Nonce[:], nonceDropVote):
-			authorize = false
-		default:
-			return nil, errInvalidVote
-		}
-		if snap.cast(header.Coinbase, authorize) {
-			snap.Votes = append(snap.Votes, &Vote{
-				Signer:    signer,
-				Block:     number,
-				Address:   header.Coinbase,
-				Authorize: authorize,
-			})
-		}
-		// If the vote passed, update the list of signers
-		if tally := snap.Tally[header.Coinbase]; tally.Votes > len(snap.Signers)/2 {
-			if tally.Authorize {
-				snap.Signers[header.Coinbase] = struct{}{}
-			} else {
-				delete(snap.Signers, header.Coinbase)
-
-				// Signer list shrunk, delete any leftover recent caches
-				if limit := uint64(len(snap.Signers)/2 + 1); number >= limit {
-					delete(snap.Recents, number-limit)
+			// Header authorized, discard any previous votes from the signer
+			for i, vote := range snap.Votes {
+				if vote.Signer == signer && vote.Address == voteAddr {
+					snap.uncast(vote.Address, vote.Authorize)
+					snap.Votes = append(snap.Votes[:i], snap.Votes[i+1:]...)
+					break // only one vote allowed
 				}
-				// Discard any previous votes the deauthorized signer cast
+			}
+			// Tally up the new vote from the signer
+			var authorize bool
+			switch {
+			case bytes.Equal(header.Nonce[:], nonceAuthVote):
+				authorize = true
+			case bytes.Equal(header.Nonce[:], nonceDropVote):
+				authorize = false
+			default:
+				return nil, errInvalidVote
+			}
+			if snap.cast(voteAddr, authorize) {
+				snap.Votes = append(snap.Votes, &Vote{
+					Signer:    signer,
+					Block:     number,
+					Address:   voteAddr,
+					Authorize: authorize,
+				})
+			}
+			// If the vote passed, update the list of signers
+			if tally := snap.Tally[voteAddr]; tally.Votes > len(snap.Signers)/2 {
+				if tally.Authorize {
+					snap.Signers[voteAddr] = struct{}{}
+				} else {
+					delete(snap.Signers, voteAddr)
+
+					// Signer list shrunk, delete any leftover recent caches
+					if limit := uint64(len(snap.Signers)/2 + 1); number >= limit {
+						delete(snap.Recents, number-limit)
+					}
+					// Discard any previous votes the deauthorized signer cast
+					for i := 0; i < len(snap.Votes); i++ {
+						if snap.Votes[i].Signer == voteAddr {
+							snap.uncast(snap.Votes[i].Address, snap.Votes[i].Authorize)
+							snap.Votes = append(snap.Votes[:i], snap.Votes[i+1:]...)
+							i--
+						}
+					}
+				}
+				// Discard any previous votes around the just changed account
 				for i := 0; i < len(snap.Votes); i++ {
-					if snap.Votes[i].Signer == header.Coinbase {
-						// Uncast the vote from the cached tally
-						snap.uncast(snap.Votes[i].Address, snap.Votes[i].Authorize)
-
-						// Uncast the vote from the chronological list
+					if snap.Votes[i].Address == voteAddr {
 						snap.Votes = append(snap.Votes[:i], snap.Votes[i+1:]...)
-
 						i--
 					}
 				}
+				delete(snap.Tally, voteAddr)
 			}
-			// Discard any previous votes around the just changed account
-			for i := 0; i < len(snap.Votes); i++ {
-				if snap.Votes[i].Address == header.Coinbase {
-					snap.Votes = append(snap.Votes[:i], snap.Votes[i+1:]...)
-					i--
-				}
-			}
-			delete(snap.Tally, header.Coinbase)
 		}
+
 		// If we're taking too much time (ecrecover), notify the user once a while
 		if time.Since(logged) > 8*time.Second {
 			log.Info("Reconstructing voting history", "processed", i, "total", len(headers), "elapsed", common.PrettyDuration(time.Since(start)))
@@ -303,9 +366,26 @@ func (s *Snapshot) signers() []common.Address {
 
 // inturn returns if a signer at a given block height is in-turn or not.
 func (s *Snapshot) inturn(number uint64, signer common.Address) bool {
+	bigNumber := new(big.Int).SetUint64(number)
+	if s.config.IsChaophraya(bigNumber) {
+		if len(s.Validators) == 0 {
+			return false
+		}
+		offset := number % uint64(len(s.Validators))
+		return s.Validators[offset] == signer
+	}
 	signers, offset := s.signers(), 0
 	for offset < len(signers) && signers[offset] != signer {
 		offset++
 	}
 	return (number % uint64(len(signers))) == uint64(offset)
+}
+
+// getInturnSigner returns the in-turn signer for a given block number (PoSA only).
+func (s *Snapshot) getInturnSigner(number uint64) common.Address {
+	if len(s.Validators) == 0 {
+		return common.Address{}
+	}
+	offset := number % uint64(len(s.Validators))
+	return s.Validators[offset]
 }

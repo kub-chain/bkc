@@ -22,6 +22,7 @@ import (
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/consensus/misc"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/tracing"
@@ -61,13 +62,14 @@ func (p *StateProcessor) chainConfig() *params.ChainConfig {
 // transactions failed to execute due to insufficient gas it will return an error.
 func (p *StateProcessor) Process(ctx context.Context, block *types.Block, statedb *state.StateDB, cfg vm.Config) (*ProcessResult, error) {
 	var (
-		config      = p.chainConfig()
-		receipts    types.Receipts
-		header      = block.Header()
-		blockHash   = block.Hash()
+		config     = p.chainConfig()
+		receipts   types.Receipts
+		header     = block.Header()
+		blockHash  = block.Hash()
 		blockNumber = block.Number()
-		allLogs     []*types.Log
-		gp          = NewGasPool(block.GasLimit())
+		allLogs    []*types.Log
+		gp         = NewGasPool(block.GasLimit())
+		systemTxs  types.Transactions
 	)
 	var tracingStateDB = vm.StateDB(statedb)
 	if hooks := cfg.Tracer; hooks != nil {
@@ -96,6 +98,15 @@ func (p *StateProcessor) Process(ctx context.Context, block *types.Block, stated
 
 	// Iterate over and process the individual transactions
 	for i, tx := range block.Transactions() {
+		if config.ChaophrayaBlock != nil && config.IsChaophraya(blockNumber) {
+			if posa, ok := p.chain.Engine().(consensus.PoSA); ok {
+				isSystemTx, _ := posa.IsSystemTransaction(tx, block.Header(), p.chain)
+				if isSystemTx {
+					systemTxs = append(systemTxs, tx)
+					continue
+				}
+			}
+		}
 		msg, err := TransactionToMessage(tx, signer, header.BaseFee)
 		if err != nil {
 			return nil, fmt.Errorf("could not apply tx %d [%v]: %w", i, tx.Hash().Hex(), err)
@@ -120,8 +131,10 @@ func (p *StateProcessor) Process(ctx context.Context, block *types.Block, stated
 		return nil, err
 	}
 
-	// Finalize the block, applying any consensus engine specific extras (e.g. block rewards)
-	p.chain.Engine().Finalize(p.chain, header, tracingStateDB, block.Body())
+	// Finalize the block, applying any consensus engine specific extras (e.g. block rewards).
+	// Pass the underlying statedb (not tracingStateDB) so PoSA system-tx contract calls
+	// can type-assert to *state.StateDB.
+	p.chain.Engine().Finalize(p.chain, header, statedb, block.Body())
 
 	return &ProcessResult{
 		Receipts: receipts,

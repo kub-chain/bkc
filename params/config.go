@@ -1082,6 +1082,10 @@ func (c *ChainConfig) CheckConfigForkOrder() error {
 		{name: "londonBlock", block: c.LondonBlock},
 		{name: "arrowGlacierBlock", block: c.ArrowGlacierBlock, optional: true},
 		{name: "grayGlacierBlock", block: c.GrayGlacierBlock, optional: true},
+		// BKC hardforks — come after all upstream pre-merge block forks
+		{name: "erawanBlock", block: c.ErawanBlock, optional: true},
+		{name: "chaophrayaBlock", block: c.ChaophrayaBlock, optional: true},
+		{name: "lausanneBlock", block: c.LausanneBlock, optional: true},
 		{name: "mergeNetsplitBlock", block: c.MergeNetsplitBlock, optional: true},
 		{name: "erawanBlock", block: c.ErawanBlock, optional: true},
 		{name: "chaophrayaBlock", block: c.ChaophrayaBlock, optional: true},
