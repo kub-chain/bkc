@@ -472,6 +472,12 @@ func decodeStorageKey(s string) (h common.Hash, inputLength int, err error) {
 //   - When number is -2 the chain latest header is returned.
 //   - When number is -3 the chain finalized header is returned.
 //   - When number is -4 the chain safe header is returned.
+// GetHeaderTypeByNumber returns the raw header for the given block number.
+// Used by the clique PoSA engine to fetch the seed block for validator selection.
+func (api *BlockChainAPI) GetHeaderTypeByNumber(ctx context.Context, number rpc.BlockNumber) (*types.Header, error) {
+	return api.b.HeaderByNumber(ctx, number)
+}
+
 func (api *BlockChainAPI) GetHeaderByNumber(ctx context.Context, number rpc.BlockNumber) (map[string]interface{}, error) {
 	header, err := api.b.HeaderByNumber(ctx, number)
 	if header != nil && err == nil {

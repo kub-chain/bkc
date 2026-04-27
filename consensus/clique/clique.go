@@ -217,7 +217,7 @@ type Clique struct {
 
 // New creates a Clique proof-of-authority consensus engine with the initial
 // signers set to the ones provided by the user.
-func New(config *params.ChainConfig, db ethdb.Database, ethAPI EthAPI) *Clique {
+func New(config *params.ChainConfig, db ethdb.Database, ethAPI EthAPI, contractClient ContractClient) *Clique {
 	// Deep-copy the CliqueConfig so defaults can be set without mutating the original
 	cliqConf := *config.Clique
 	if cliqConf.Epoch == 0 {
@@ -231,13 +231,14 @@ func New(config *params.ChainConfig, db ethdb.Database, ethAPI EthAPI) *Clique {
 	signatures := lru.NewCache[common.Hash, common.Address](inmemorySignatures)
 
 	return &Clique{
-		config:     &newConf,
-		db:         db,
-		recents:    recents,
-		signatures: signatures,
-		proposals:  make(map[common.Address]bool),
-		signer:     types.NewEIP155Signer(newConf.ChainID),
-		ethAPI:     ethAPI,
+		config:         &newConf,
+		db:             db,
+		recents:        recents,
+		signatures:     signatures,
+		proposals:      make(map[common.Address]bool),
+		signer:         types.NewEIP155Signer(newConf.ChainID),
+		ethAPI:         ethAPI,
+		contractClient: contractClient,
 	}
 }
 
@@ -728,15 +729,17 @@ func (c *Clique) Prepare(chain consensus.ChainHeaderReader, header *types.Header
 
 	// At PoSA span boundaries, embed the validator list + contract addresses.
 	if isNextBlockPoS(chain.Config(), header.Number) && needToUpdateValidatorList(chain.Config(), header.Number) {
-		// Phase 1: no contracts, use current Signers as validators with VotingPower = 1
-		for _, s := range snap.signers() {
-			v := ctypes.Validator{Address: s, VotingPower: 1}
-			header.Extra = append(header.Extra, v.HeaderBytes()...)
+		newValidators, systemContracts, err := c.contractClient.GetCurrentValidators(header.ParentHash, new(big.Int).SetUint64(number+1))
+		if err != nil {
+			log.Error("GetCurrentValidators", "err", err.Error())
+			return errors.New("unknown validators")
 		}
-		// Embed system contract addresses (all zero in Phase 1)
-		header.Extra = append(header.Extra, snap.SystemContracts.StakeManager.Bytes()...)
-		header.Extra = append(header.Extra, snap.SystemContracts.SlashManager.Bytes()...)
-		header.Extra = append(header.Extra, snap.SystemContracts.OfficialNode.Bytes()...)
+		for _, validator := range newValidators {
+			header.Extra = append(header.Extra, validator.HeaderBytes()...)
+		}
+		header.Extra = append(header.Extra, systemContracts.StakeManager.Bytes()...)
+		header.Extra = append(header.Extra, systemContracts.SlashManager.Bytes()...)
+		header.Extra = append(header.Extra, systemContracts.OfficialNode.Bytes()...)
 	}
 
 	header.Extra = append(header.Extra, make([]byte, extraSeal)...)
@@ -760,20 +763,27 @@ func (c *Clique) Prepare(chain consensus.ChainHeaderReader, header *types.Header
 }
 
 // Finalize implements consensus.Engine.
-// For Chaophraya it verifies system transactions (commitSpan, slash, distributeIncoming)
-// that were included in the block but skipped by the EVM during Process.
-func (c *Clique) Finalize(chain consensus.ChainHeaderReader, header *types.Header, st vm.StateDB, body *types.Body) {
-	if !chain.Config().IsChaophraya(header.Number) {
+// For Chaophraya blocks it replays the pre-identified system transactions
+// (commitSpan, slash, distributeIncoming) that were skipped by the state
+// processor. receipts and usedGas are in/out: the caller passes user-tx totals
+// and this method appends system-tx receipts and accumulates their gas so the
+// caller can build a correct ProcessResult.
+// Both pointers may be nil when called from FinalizeAndAssemble (mining path),
+// in which case gas and receipt tracking are skipped.
+func (c *Clique) Finalize(chain consensus.ChainHeaderReader, header *types.Header, st vm.StateDB, body *types.Body, receipts *types.Receipts, usedGas *uint64) {
+	if !chain.Config().IsChaophraya(header.Number) || c.contractClient == nil {
 		return
 	}
-	c.contractClient.SetBKCValidatorAddress(c.getValidatorContract(header))
+
+	validatorContract := c.getValidatorContract(header)
+	c.contractClient.SetBKCValidatorAddress(validatorContract)
 	if chain.Config().ChaophrayaBlock.Cmp(header.Number) == 0 {
-		log.Info("⭐️ POS Started", "number", header.Number)
+		log.Info("⭐️ POS Started", "number", header.Number, "validatorContract", validatorContract)
 	}
 
+	// Tracing path: best-effort balance drain only (no *state.StateDB available).
 	statedb, ok := st.(*state.StateDB)
 	if !ok {
-		// Tracing path: best-effort balance drain only.
 		bal := st.GetBalance(consensus.SystemAddress)
 		if bal.Sign() > 0 {
 			st.SubBalance(consensus.SystemAddress, bal, tracing.BalanceChangeUnspecified)
@@ -789,22 +799,27 @@ func (c *Clique) Finalize(chain consensus.ChainHeaderReader, header *types.Heade
 	}
 
 	cx := chainContext{ChainHeaderReader: chain, clique: c}
+	txs := make([]*types.Transaction, 0)
+	var sysReceipts []*types.Receipt
 
-	// Collect system txs from the block body (they were skipped by EVM in Process).
-	systemTxs := make([]*types.Transaction, 0)
+	// Collect system txs that were skipped by Process (nil when mining).
+	systemTxs := make([]*types.Transaction, 0, len(body.Transactions))
 	for _, tx := range body.Transactions {
-		isSystem, _ := c.IsSystemTransaction(tx, header, chain)
-		if isSystem {
+		if isSystem, _ := c.IsSystemTransaction(tx, header, chain); isSystem {
 			systemTxs = append(systemTxs, tx)
 		}
 	}
 
-	txs := make([]*types.Transaction, 0)
-	receipts := make([]*types.Receipt, 0)
-	usedGas := header.GasUsed
+	// When called from state_processor.Process, usedGas is non-nil and we must
+	// accumulate system-tx gas. Use header.GasUsed as a scratch variable otherwise.
+	gasPtr := usedGas
+	if gasPtr == nil {
+		scratch := header.GasUsed
+		gasPtr = &scratch
+	}
 
 	if isSpanCommitmentBlock(chain.Config(), header.Number) {
-		if err := c.commitSpan(c.val, statedb, header, cx, &txs, &receipts, &systemTxs, &usedGas, false); err != nil {
+		if err := c.commitSpan(c.val, statedb, header, cx, &txs, &sysReceipts, &systemTxs, gasPtr, false); err != nil {
 			log.Error("Finalize: commitSpan failed", "err", err)
 			return
 		}
@@ -813,15 +828,19 @@ func (c *Clique) Finalize(chain consensus.ChainHeaderReader, header *types.Heade
 	blockSigner, _ := ecrecover(header, c.signatures)
 	if !isInturnDifficulty(header.Difficulty) && (blockSigner == snap.SystemContracts.OfficialNode || blockSigner == snap.SystemContracts.SuperNode) {
 		inturnSigner := snap.getInturnSigner(header.Number.Uint64())
-		if err := c.slash(inturnSigner, chain, statedb, header, cx, &txs, &receipts, &systemTxs, &usedGas, false, snap); err != nil {
+		if err := c.slash(inturnSigner, chain, statedb, header, cx, &txs, &sysReceipts, &systemTxs, gasPtr, false, snap); err != nil {
 			log.Error("Finalize: slash failed", "err", err)
 			return
 		}
 	}
 
-	if err := c.distributeIncoming(header.Coinbase, statedb, header, cx, &txs, &receipts, &systemTxs, &usedGas, false, snap); err != nil {
+	if err := c.distributeIncoming(header.Coinbase, statedb, header, cx, &txs, &sysReceipts, &systemTxs, gasPtr, false, snap); err != nil {
 		log.Error("Finalize: distributeIncoming failed", "err", err)
 		return
+	}
+
+	if receipts != nil {
+		*receipts = append(*receipts, sysReceipts...)
 	}
 }
 
@@ -886,6 +905,13 @@ func (c *Clique) Authorize(signer common.Address, signFn SignerFn, signTxFn ctyp
 	if c.contractClient != nil {
 		c.contractClient.Inject(signer, signTxFn)
 	}
+}
+
+// SetEthAPI injects the EthAPI so the engine can fetch block headers for validator selection.
+func (c *Clique) SetEthAPI(ethAPI EthAPI) {
+	c.lock.Lock()
+	c.ethAPI = ethAPI
+	c.lock.Unlock()
 }
 
 // SetContractClient injects a ContractClient so the engine can call PoSA smart contracts.
