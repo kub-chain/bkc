@@ -134,13 +134,17 @@ func (p *StateProcessor) Process(ctx context.Context, block *types.Block, stated
 	// Finalize the block, applying any consensus engine specific extras (e.g. block rewards).
 	// Pass the underlying statedb (not tracingStateDB) so PoSA system-tx contract calls
 	// can type-assert to *state.StateDB.
-	p.chain.Engine().Finalize(p.chain, header, statedb, block.Body())
+	// receipts and totalGas are passed as in/out parameters: Finalize appends any
+	// system-tx receipts and accumulates their gas so ProcessResult totals match the
+	// block header (bloom, GasUsed).
+	totalGas := gp.Used()
+	p.chain.Engine().Finalize(p.chain, header, statedb, block.Body(), &receipts, &totalGas)
 
 	return &ProcessResult{
 		Receipts: receipts,
 		Requests: requests,
 		Logs:     allLogs,
-		GasUsed:  gp.Used(),
+		GasUsed:  totalGas,
 	}, nil
 }
 

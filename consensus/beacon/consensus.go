@@ -346,9 +346,9 @@ func (beacon *Beacon) Prepare(chain consensus.ChainHeaderReader, header *types.H
 }
 
 // Finalize implements consensus.Engine and processes withdrawals on top.
-func (beacon *Beacon) Finalize(chain consensus.ChainHeaderReader, header *types.Header, state vm.StateDB, body *types.Body) {
+func (beacon *Beacon) Finalize(chain consensus.ChainHeaderReader, header *types.Header, state vm.StateDB, body *types.Body, receipts *types.Receipts, usedGas *uint64) {
 	if !beacon.IsPoSHeader(header) {
-		beacon.ethone.Finalize(chain, header, state, body)
+		beacon.ethone.Finalize(chain, header, state, body, receipts, usedGas)
 		return
 	}
 	// Withdrawals processing.
@@ -388,7 +388,7 @@ func (beacon *Beacon) FinalizeAndAssemble(ctx context.Context, chain consensus.C
 	}
 	// Finalize and assemble the block.
 	_, _, finalizeSpanEnd := telemetry.StartSpan(ctx, "consensus.beacon.Finalize")
-	beacon.Finalize(chain, header, state, body)
+	beacon.Finalize(chain, header, state, body, nil, nil)
 	finalizeSpanEnd(nil)
 
 	// Assign the final state root to header.
@@ -464,3 +464,21 @@ func (beacon *Beacon) SetThreads(threads int) {
 		th.SetThreads(threads)
 	}
 }
+
+// IsSystemTransaction implements consensus.PoSA by delegating to the inner
+// engine when it supports the PoSA interface (e.g. Clique in Chaophraya mode).
+func (beacon *Beacon) IsSystemTransaction(tx *types.Transaction, header *types.Header, chain consensus.ChainHeaderReader) (bool, error) {
+	if posa, ok := beacon.ethone.(consensus.PoSA); ok {
+		return posa.IsSystemTransaction(tx, header, chain)
+	}
+	return false, nil
+}
+
+// IsInturn implements consensus.PoSA by delegating to the inner engine.
+func (beacon *Beacon) IsInturn(chain consensus.ChainHeaderReader, header *types.Header, signer common.Address) bool {
+	if posa, ok := beacon.ethone.(consensus.PoSA); ok {
+		return posa.IsInturn(chain, header, signer)
+	}
+	return false
+}
+
