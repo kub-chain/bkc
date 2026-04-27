@@ -609,11 +609,14 @@ func (miner *Miner) fillTransactions(ctx context.Context, interrupt *atomic.Int3
 }
 
 // totalFees computes total consumed miner fees in Wei. Block transactions and receipts have to have the same order.
+// In PoSA, FinalizeAndAssemble appends system transactions after user transactions, so receipts may be shorter
+// than block.Transactions(); iterating receipts correctly covers only the user-transaction portion.
 func totalFees(block *types.Block, receipts []*types.Receipt) *big.Int {
 	feesWei := new(big.Int)
-	for i, tx := range block.Transactions() {
-		minerFee, _ := tx.EffectiveGasTip(block.BaseFee())
-		feesWei.Add(feesWei, new(big.Int).Mul(new(big.Int).SetUint64(receipts[i].GasUsed), minerFee))
+	txs := block.Transactions()
+	for i, receipt := range receipts {
+		minerFee, _ := txs[i].EffectiveGasTip(block.BaseFee())
+		feesWei.Add(feesWei, new(big.Int).Mul(new(big.Int).SetUint64(receipt.GasUsed), minerFee))
 	}
 	return feesWei
 }
