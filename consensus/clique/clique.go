@@ -36,6 +36,7 @@ import (
 	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/consensus/clique/ctypes"
 	"github.com/ethereum/go-ethereum/consensus/clique/hardfork"
+	"github.com/ethereum/go-ethereum/consensus/clique/hardfork/basel"
 	"github.com/ethereum/go-ethereum/consensus/clique/hardfork/lausanne"
 	"github.com/ethereum/go-ethereum/consensus/misc"
 	"github.com/ethereum/go-ethereum/consensus/misc/eip1559"
@@ -274,26 +275,6 @@ func (c *Clique) IsSystemTransaction(tx *types.Transaction, header *types.Header
 	return false, nil
 }
 
-// IsInturn implements consensus.PoSA, reporting whether the local validator
-// should produce the given header in-turn.
-func (c *Clique) IsInturn(chain consensus.ChainHeaderReader, header *types.Header, signer common.Address) bool {
-	number := header.Number.Uint64()
-	snap, err := c.snapshot(chain, number-1, header.ParentHash, nil)
-	if err != nil {
-		return false
-	}
-	if chain.Config().IsChaophraya(header.Number) {
-		c.lock.RLock()
-		val := c.val
-		c.lock.RUnlock()
-		if val != snap.getInturnSigner(number) && val != snap.SystemContracts.OfficialNode && val != snap.SystemContracts.SuperNode {
-			return false
-		}
-		return true
-	}
-	return snap.inturn(number, signer)
-}
-
 // Author implements consensus.Engine, returning the Ethereum address recovered
 // from the signature in the header's extra-data section.
 func (c *Clique) Author(header *types.Header) (common.Address, error) {
@@ -380,6 +361,9 @@ func (c *Clique) verifyHeader(chain consensus.ChainHeaderReader, header *types.H
 			signerBytesLength = validatorBytesLength
 			signersBytes -= contractBytesLength
 		}
+	}
+	if c.config.IsBasel(header.Number) && header.Number.Cmp(new(big.Int).Add(c.config.BaselBlock.Block, common.Big1)) == 0 {
+		checkpoint = true
 	}
 	if !checkpoint && signersBytes != 0 {
 		return errExtraSigners
@@ -631,6 +615,17 @@ func (c *Clique) verifySealPoS(snap *Snapshot, header *types.Header, parents []*
 	if err != nil {
 		return err
 	}
+	if c.config.IsBasel(header.Number) && header.Number.Cmp(new(big.Int).Add(c.config.BaselBlock.Block, common.Big1)) == 0 {
+		posBytes := header.Extra[extraVanity : len(header.Extra)-extraSeal]
+		if len(posBytes) >= contractBytesLength {
+			addressBytes := posBytes[len(posBytes)-contractBytesLength:]
+			contracts, err := ParseAddressBytes(addressBytes)
+			if err == nil && len(contracts) >= 3 {
+				snap.SystemContracts.OfficialNode = common.Address{}
+				snap.SystemContracts.SuperNode = *contracts[2]
+			}
+		}
+	}
 	if _, ok := snap.Signers[signer]; !ok &&
 		signer != snap.SystemContracts.OfficialNode &&
 		signer != snap.SystemContracts.SuperNode {
@@ -731,7 +726,13 @@ func (c *Clique) Prepare(chain consensus.ChainHeaderReader, header *types.Header
 
 	// At PoSA span boundaries, embed the validator list + contract addresses.
 	if isNextBlockPoS(chain.Config(), header.Number) && needToUpdateValidatorList(chain.Config(), header.Number) {
-		newValidators, systemContracts, err := c.contractClient.GetCurrentValidators(header.ParentHash, new(big.Int).SetUint64(number+1))
+		var newValidators []*ctypes.Validator
+		var systemContracts *ctypes.SystemContracts
+		if c.config.IsBasel(header.Number) {
+			newValidators, systemContracts, err = c.contractClient.GetCurrentValidatorsWithSuperNode(header.ParentHash, new(big.Int).SetUint64(number+1))
+		} else {
+			newValidators, systemContracts, err = c.contractClient.GetCurrentValidators(header.ParentHash, new(big.Int).SetUint64(number+1))
+		}
 		if err != nil {
 			log.Error("GetCurrentValidators", "err", err.Error())
 			return errors.New("unknown validators")
@@ -739,9 +740,29 @@ func (c *Clique) Prepare(chain consensus.ChainHeaderReader, header *types.Header
 		for _, validator := range newValidators {
 			header.Extra = append(header.Extra, validator.HeaderBytes()...)
 		}
+		if c.config.IsBasel(header.Number) {
+			header.Extra = append(header.Extra, systemContracts.StakeManager.Bytes()...)
+			header.Extra = append(header.Extra, systemContracts.SlashManager.Bytes()...)
+			header.Extra = append(header.Extra, systemContracts.SuperNode.Bytes()...)
+		} else {
+			header.Extra = append(header.Extra, systemContracts.StakeManager.Bytes()...)
+			header.Extra = append(header.Extra, systemContracts.SlashManager.Bytes()...)
+			header.Extra = append(header.Extra, systemContracts.OfficialNode.Bytes()...)
+		}
+	}
+
+	// Ensure the timestamp has the correct delay
+	parent := chain.GetHeader(header.ParentHash, number-1)
+	if parent == nil {
+		return consensus.ErrUnknownAncestor
+	}
+
+	if c.config.IsBasel(header.Number) && header.Number.Cmp(new(big.Int).Add(c.config.BaselBlock.Block, common.Big1)) == 0 {
+		var systemContracts *ctypes.SystemContracts
+		_, systemContracts, err = c.contractClient.GetCurrentValidatorsWithSuperNode(header.ParentHash, new(big.Int).SetUint64(number+1))
 		header.Extra = append(header.Extra, systemContracts.StakeManager.Bytes()...)
 		header.Extra = append(header.Extra, systemContracts.SlashManager.Bytes()...)
-		header.Extra = append(header.Extra, systemContracts.OfficialNode.Bytes()...)
+		header.Extra = append(header.Extra, systemContracts.SuperNode.Bytes()...)
 	}
 
 	header.Extra = append(header.Extra, make([]byte, extraSeal)...)
@@ -752,16 +773,46 @@ func (c *Clique) Prepare(chain consensus.ChainHeaderReader, header *types.Header
 		header.MixDigest = common.Hash{}
 	}
 
-	// Ensure the timestamp has the correct delay
-	parent := chain.GetHeader(header.ParentHash, number-1)
-	if parent == nil {
-		return consensus.ErrUnknownAncestor
-	}
 	header.Time = parent.Time + c.config.GetBlockPeriod(header.Number)
+
+	if wasSlashed, err := c.isPreviousBlockSlashed(chain, snap, parent, header); err == nil && wasSlashed {
+		header.Time += 2
+	}
+
 	if header.Time < uint64(time.Now().Unix()) {
 		header.Time = uint64(time.Now().Unix())
 	}
 	return nil
+}
+
+// isPreviousBlockSlashed returns true when the previous block was signed out-of-turn
+// by the super-node and the in-turn signer for that block has not been slashed yet.
+func (c *Clique) isPreviousBlockSlashed(chain consensus.ChainHeaderReader, snap *Snapshot, parent *types.Header, header *types.Header) (bool, error) {
+	if c.contractClient == nil {
+		return false, nil
+	}
+	if !c.config.IsBasel(parent.Number) {
+		return false, nil
+	}
+	if isSpanFirstBlock(c.config, header.Number) {
+		return false, nil
+	}
+	if parent.Coinbase != snap.SystemContracts.SuperNode || !isNoturnDifficulty(parent.Difficulty) {
+		return false, nil
+	}
+	previousInturnSigner := snap.getInturnSigner(header.Number.Uint64() - 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	currentSpan, err := c.contractClient.GetCurrentSpan(ctx, header)
+	if err != nil {
+		return false, err
+	}
+	slashed, err := c.contractClient.IsSlashed(snap.SystemContracts.SlashManager, chain, previousInturnSigner, currentSpan, parent)
+	if err != nil {
+		return false, err
+	}
+	log.Debug("Checked previous block slash status", "previousInturnSigner", previousInturnSigner, "alreadySlashed", slashed, "parent", parent.Number)
+	return !slashed, nil
 }
 
 // Finalize implements consensus.Engine.
@@ -796,6 +847,7 @@ func (c *Clique) Finalize(chain consensus.ChainHeaderReader, header *types.Heade
 			return
 		}
 	}
+
 	if chain.Config().ChaophrayaBlock.Cmp(header.Number) == 0 {
 		log.Info("⭐️ POS Started", "number", header.Number, "validatorContract", validatorContract)
 	}
@@ -824,6 +876,18 @@ func (c *Clique) Finalize(chain consensus.ChainHeaderReader, header *types.Heade
 	if gasPtr == nil {
 		scratch := header.GasUsed
 		gasPtr = &scratch
+	}
+
+	if c.config.IsBasel(header.Number) && header.Number.Cmp(c.config.BaselBlock.Block) == 0 {
+		validatorId, superNodeAddress, err := c.applyBaselHardfork(header, statedb, snap.SystemContracts.StakeManager, snap.SystemContracts.SlashManager)
+		if err != nil {
+			log.Error("Finalize: applyBaselHardfork failed", "err", err)
+			return
+		}
+		if err := c.intialSuperNode(validatorId, superNodeAddress, statedb, header, cx, &txs, &sysReceipts, &systemTxs, gasPtr, false, snap); err != nil {
+			log.Error("Finalize: intialSuperNode failed", "err", err)
+			return
+		}
 	}
 
 	if isSpanCommitmentBlock(chain.Config(), header.Number) {
@@ -879,6 +943,30 @@ func (c *Clique) FinalizeAndAssemble(ctx context.Context, chain consensus.ChainH
 
 		newTxs := make([]*types.Transaction, 0)
 		newReceipts := make([]*types.Receipt, 0)
+
+		if c.config.IsBasel(header.Number) && header.Number.Cmp(c.config.BaselBlock.Block) == 0 {
+			validatorId, superNodeAddress, err := c.applyBaselHardfork(header, statedb, snap.SystemContracts.StakeManager, snap.SystemContracts.SlashManager)
+			if err != nil {
+				return nil, err
+			}
+			if err := c.intialSuperNode(validatorId, superNodeAddress, statedb, header, cx, &newTxs, &newReceipts, nil, &header.GasUsed, true, snap); err != nil {
+				return nil, err
+			}
+		}
+
+		if c.config.IsBasel(header.Number) && header.Number.Cmp(new(big.Int).Add(c.config.BaselBlock.Block, big.NewInt(1))) == 0 {
+			posBytes := header.Extra[extraVanity : len(header.Extra)-extraSeal]
+			if len(posBytes) < contractBytesLength {
+				log.Error("posBytes error", "bytes", posBytes)
+			}
+			addressBytes := posBytes[len(posBytes)-contractBytesLength:]
+			contracts, err := ParseAddressBytes(addressBytes)
+			if err != nil {
+				log.Error("posBytes error", "posBytes", posBytes, "addressBytes", addressBytes)
+			}
+			snap.SystemContracts.OfficialNode = common.Address{}
+			snap.SystemContracts.SuperNode = *contracts[2]
+		}
 
 		if isSpanCommitmentBlock(chain.Config(), header.Number) {
 			if err := c.commitSpan(c.val, statedb, header, cx, &newTxs, &newReceipts, nil, &header.GasUsed, true); err != nil {
@@ -976,6 +1064,54 @@ func (c *Clique) applyLausanneHardfork(header *types.Header, state *state.StateD
 	hardfork.ApplyHardfork(state, instruction)
 	log.Info("⭐️ Lausanne Started", "number", header.Number, "name", instruction.Name, "stakeManagerStorage", stakeManagerStorage, "stakeManager", stakeManager, "slashManager", slashManager, "nftContract", nftContract, "kkub", kkub, "slashThreshold", slashThreshold, "slashEpochSize", slashEpochSize, "soloSlashRate", soloSlashRate)
 	return nil
+}
+
+func (c *Clique) applyBaselHardfork(header *types.Header, state *state.StateDB, stakeManager common.Address, slashManager common.Address) (uint64, common.Address, error) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stakeManagerStorage, err := c.contractClient.GetStakeManagerStorage(ctx, header)
+	if err != nil {
+		return 0, common.Address{}, fmt.Errorf("failed to get stake manager storage: %v", err)
+	}
+	stakeManagerVault, err := c.contractClient.GetStakeManagerVault(ctx, header, stakeManager)
+	if err != nil {
+		return 0, common.Address{}, fmt.Errorf("failed to get stake manager vault: %v", err)
+	}
+	nftContract, err := c.contractClient.GetNftContract(ctx, header, stakeManager)
+	if err != nil {
+		return 0, common.Address{}, fmt.Errorf("failed to get nft contract: %v", err)
+	}
+	bkcValidatorSet := c.getValidatorContract(header)
+
+	officialNodeValidatorShare, err := c.contractClient.GetValidatorInfoValidatorShareContractByIndex(ctx, header, stakeManagerStorage, big.NewInt(0))
+	if err != nil {
+		return 0, common.Address{}, fmt.Errorf("failed to get official node validator share: %v", err)
+	}
+	params := basel.BaselParams{
+		StakeManagerV3:             stakeManager,
+		StakeManagerStorageV3:      stakeManagerStorage,
+		StakeManagerVaultV3:        stakeManagerVault,
+		SlashManagerV3:             slashManager,
+		NftContractV3:              nftContract,
+		BKCValidatorSetV3:          bkcValidatorSet,
+		OfficialNodeValidatorShare: officialNodeValidatorShare,
+		SuperNodeAddress:           c.config.BaselBlock.SuperNode,
+		SuperNodeOwnerAddress:      c.config.BaselBlock.SuperNodeOwner,
+		BaselBlock:                 c.config.BaselBlock.Block,
+	}
+
+	instruction, nextValidatorId, superNodeAddress, err := basel.New(state, params)
+	if err != nil {
+		return 0, common.Address{}, fmt.Errorf("failed to create basel instruction: %v", err)
+	}
+	hardfork.ApplyHardfork(state, instruction)
+	log.Info("⭐️ Basel Started", "number", header.Number, "name", instruction.Name, "nextValidatorId", nextValidatorId, "superNodeAddress", superNodeAddress)
+	return nextValidatorId, superNodeAddress, nil
+}
+
+func (c *Clique) intialSuperNode(validatorId uint64, superNodeAddress common.Address, state *state.StateDB, header *types.Header, chain ctypes.ChainContext,
+	txs *[]*types.Transaction, receipts *[]*types.Receipt, receivedTxs *[]*types.Transaction, usedGas *uint64, mining bool, snap *Snapshot) error {
+	return c.contractClient.InitialSuperNode(snap.SystemContracts.StakeManager, validatorId, superNodeAddress, state, header, chain, txs, receipts, receivedTxs, usedGas, mining)
 }
 
 // SetEthAPI injects the EthAPI so the engine can fetch block headers for validator selection.
@@ -1269,33 +1405,6 @@ type chainContext struct {
 
 func (c chainContext) Engine() consensus.Engine { return c.clique }
 
-// isPreviousBlockSlashed returns true when the previous block was signed out-of-turn
-// by the super-node and the in-turn signer for that block has not been slashed yet.
-func (c *Clique) isPreviousBlockSlashed(chain consensus.ChainHeaderReader, snap *Snapshot, parent *types.Header, header *types.Header) (bool, error) {
-	if c.contractClient == nil {
-		return false, nil
-	}
-	if isSpanFirstBlock(c.config, header.Number) {
-		return false, nil
-	}
-	if parent.Coinbase != snap.SystemContracts.SuperNode || !isNoturnDifficulty(parent.Difficulty) {
-		return false, nil
-	}
-	previousInturnSigner := snap.getInturnSigner(header.Number.Uint64() - 1)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	currentSpan, err := c.contractClient.GetCurrentSpan(ctx, header)
-	if err != nil {
-		return false, err
-	}
-	slashed, err := c.contractClient.IsSlashed(snap.SystemContracts.SlashManager, chain, previousInturnSigner, currentSpan, parent)
-	if err != nil {
-		return false, err
-	}
-	log.Debug("Checked previous block slash status", "previousInturnSigner", previousInturnSigner, "alreadySlashed", slashed, "parent", parent.Number)
-	return !slashed, nil
-}
-
 // slash sends a slash transaction for spoiledVal if it hasn't been slashed in the current span.
 func (c *Clique) slash(spoiledVal common.Address, chain consensus.ChainHeaderReader, statedb *state.StateDB, header *types.Header, cx ctypes.ChainContext,
 	txs *[]*types.Transaction, receipts *[]*types.Receipt, receivedTxs *[]*types.Transaction, usedGas *uint64, mining bool, snap *Snapshot) error {
@@ -1348,6 +1457,37 @@ func (c *Clique) commitSpan(val common.Address, statedb *state.StateDB, header *
 	}
 	validatorBytes, _ := rlp.EncodeToBytes(validators)
 	return c.contractClient.CommitSpan(val, statedb, header, cx, txs, receipts, receivedTxs, usedGas, mining, validatorBytes)
+}
+
+// IsInturn implements consensus.PoSA, reporting whether the local validator
+// should produce the given header in-turn.
+func (c *Clique) IsInturn(chain consensus.ChainHeaderReader, header *types.Header, signer common.Address) bool {
+	number := header.Number.Uint64()
+	snap, err := c.snapshot(chain, number-1, header.ParentHash, nil)
+	if err != nil {
+		return false
+	}
+	if chain.Config().IsChaophraya(header.Number) {
+		if c.config.IsBasel(header.Number) && header.Number.Cmp(new(big.Int).Add(c.config.BaselBlock.Block, common.Big1)) == 0 {
+			posBytes := header.Extra[extraVanity : len(header.Extra)-extraSeal]
+			if len(posBytes) >= contractBytesLength {
+				addressBytes := posBytes[len(posBytes)-contractBytesLength:]
+				contracts, err := ParseAddressBytes(addressBytes)
+				if err == nil && len(contracts) >= 3 {
+					snap.SystemContracts.OfficialNode = common.Address{}
+					snap.SystemContracts.SuperNode = *contracts[2]
+				}
+			}
+		}
+		c.lock.RLock()
+		val := c.val
+		c.lock.RUnlock()
+		if val != snap.getInturnSigner(number) && val != snap.SystemContracts.OfficialNode && val != snap.SystemContracts.SuperNode {
+			return false
+		}
+		return true
+	}
+	return snap.inturn(number, signer)
 }
 
 // selectNextValidatorSet uses weighted-random selection over eligible validators

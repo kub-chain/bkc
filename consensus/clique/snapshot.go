@@ -226,8 +226,28 @@ func (s *Snapshot) apply(chainConfig *params.ChainConfig, headers []*types.Heade
 			}
 		}
 
+		if s.config.IsBasel(header.Number) && header.Number.Cmp(new(big.Int).Add(s.config.BaselBlock.Block, big.NewInt(1))) == 0 {
+			posBytes := header.Extra[extraVanity : len(header.Extra)-extraSeal]
+			if len(posBytes) < contractBytesLength {
+				log.Error("posBytes error", "bytes", posBytes)
+			}
+			addressBytes := posBytes[len(posBytes)-contractBytesLength:]
+			contracts, err := ParseAddressBytes(addressBytes)
+			if err != nil {
+				log.Error("posBytes error", "posBytes", posBytes, "addressBytes", addressBytes)
+			}
+			snap.SystemContracts.OfficialNode = common.Address{}
+			snap.SystemContracts.SuperNode = *contracts[2]
+		}
+
 		if s.config.IsChaophraya(header.Number) && (s.config.IsBasel(header.Number) && header.Number.Cmp(s.config.BaselBlock.Block) == 0) {
 			if _, ok := snap.Signers[signer]; !ok && signer != snap.SystemContracts.OfficialNode {
+				return nil, errUnauthorizedSigner
+			}
+		}
+
+		if s.config.IsBasel(header.Number) && header.Number.Cmp(new(big.Int).Add(s.config.BaselBlock.Block, big.NewInt(1))) >= 0 {
+			if _, ok := snap.Signers[signer]; !ok && signer != snap.SystemContracts.OfficialNode && signer != snap.SystemContracts.SuperNode {
 				return nil, errUnauthorizedSigner
 			}
 		}
@@ -265,10 +285,13 @@ func (s *Snapshot) apply(chainConfig *params.ChainConfig, headers []*types.Heade
 
 				snap.Signers = newVals
 				snap.Validators = validators
-				if contracts != nil && len(contracts) >= 3 {
-					snap.SystemContracts.StakeManager = *contracts[0]
-					snap.SystemContracts.SlashManager = *contracts[1]
-					snap.SystemContracts.OfficialNode = *contracts[2]
+				snap.SystemContracts.StakeManager = *contracts[0]
+				snap.SystemContracts.SlashManager = *contracts[1]
+				snap.SystemContracts.OfficialNode = *contracts[2]
+
+				if s.config.IsBasel(header.Number) {
+					snap.SystemContracts.OfficialNode = common.Address{}
+					snap.SystemContracts.SuperNode = *contracts[2]
 				}
 			} else {
 				log.Error("span boundary block has too little extra data", "number", number, "len", len(posBytes))
