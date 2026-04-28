@@ -35,6 +35,8 @@ import (
 	"github.com/ethereum/go-ethereum/common/lru"
 	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/consensus/clique/ctypes"
+	"github.com/ethereum/go-ethereum/consensus/clique/hardfork"
+	"github.com/ethereum/go-ethereum/consensus/clique/hardfork/lausanne"
 	"github.com/ethereum/go-ethereum/consensus/misc"
 	"github.com/ethereum/go-ethereum/consensus/misc/eip1559"
 	"github.com/ethereum/go-ethereum/core/state"
@@ -777,25 +779,31 @@ func (c *Clique) Finalize(chain consensus.ChainHeaderReader, header *types.Heade
 
 	validatorContract := c.getValidatorContract(header)
 	c.contractClient.SetBKCValidatorAddress(validatorContract)
-	if chain.Config().ChaophrayaBlock.Cmp(header.Number) == 0 {
-		log.Info("⭐️ POS Started", "number", header.Number, "validatorContract", validatorContract)
-	}
-
-	// Tracing path: best-effort balance drain only (no *state.StateDB available).
-	statedb, ok := st.(*state.StateDB)
-	if !ok {
-		bal := st.GetBalance(consensus.SystemAddress)
-		if bal.Sign() > 0 {
-			st.SubBalance(consensus.SystemAddress, bal, tracing.BalanceChangeUnspecified)
-			st.AddBalance(header.Coinbase, bal, tracing.BalanceIncreaseRewardTransactionFee)
-		}
-		return
-	}
-
 	snap, err := c.snapshot(chain, header.Number.Uint64()-1, header.ParentHash, nil)
 	if err != nil {
 		log.Error("Finalize: failed to get snapshot", "err", err)
 		return
+	}
+
+	statedb, ok := st.(*state.StateDB)
+	if !ok {
+		log.Error("Finalize: state is not a *state.StateDB", "type", fmt.Sprintf("%T", st))
+	}
+
+	if c.config.IsLausanne(header.Number) && header.Number.Cmp(c.config.LausanneBlock) == 0 {
+		err := c.applyLausanneHardfork(header, statedb, snap.SystemContracts.StakeManager, snap.SystemContracts.SlashManager)
+		if err != nil {
+			return
+		}
+	}
+	if chain.Config().ChaophrayaBlock.Cmp(header.Number) == 0 {
+		log.Info("⭐️ POS Started", "number", header.Number, "validatorContract", validatorContract)
+	}
+
+	bal := st.GetBalance(consensus.SystemAddress)
+	if bal.Sign() > 0 {
+		st.SubBalance(consensus.SystemAddress, bal, tracing.BalanceChangeUnspecified)
+		st.AddBalance(header.Coinbase, bal, tracing.BalanceIncreaseRewardTransactionFee)
 	}
 
 	cx := chainContext{ChainHeaderReader: chain, clique: c}
@@ -851,13 +859,22 @@ func (c *Clique) FinalizeAndAssemble(ctx context.Context, chain consensus.ChainH
 		return nil, errors.New("clique does not support withdrawals")
 	}
 
-	txs := body.Transactions
+	snap, err := c.snapshot(chain, header.Number.Uint64()-1, header.ParentHash, nil)
+	if err != nil {
+		return nil, err
+	}
 
-	if chain.Config().IsChaophraya(header.Number) {
-		snap, err := c.snapshot(chain, header.Number.Uint64()-1, header.ParentHash, nil)
+	if c.config.IsLausanne(header.Number) && header.Number.Cmp(c.config.LausanneBlock) == 0 {
+		err := c.applyLausanneHardfork(header, statedb, snap.SystemContracts.StakeManager, snap.SystemContracts.SlashManager)
 		if err != nil {
 			return nil, err
 		}
+	}
+
+	txs := body.Transactions
+
+	if chain.Config().IsChaophraya(header.Number) {
+
 		cx := chainContext{ChainHeaderReader: chain, clique: c}
 
 		newTxs := make([]*types.Transaction, 0)
@@ -905,6 +922,60 @@ func (c *Clique) Authorize(signer common.Address, signFn SignerFn, signTxFn ctyp
 	if c.contractClient != nil {
 		c.contractClient.Inject(signer, signTxFn)
 	}
+}
+
+func (c *Clique) applyLausanneHardfork(header *types.Header, state *state.StateDB, stakeManager common.Address, slashManager common.Address) error {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stakeManagerStorage, err := c.contractClient.GetStakeManagerStorage(ctx, header)
+	if err != nil {
+		return fmt.Errorf("failed to get stake manager storage: %v", err)
+	}
+	stakeManagerVault, err := c.contractClient.GetStakeManagerVault(ctx, header, stakeManager)
+	if err != nil {
+		return fmt.Errorf("failed to get stake manager vault: %v", err)
+	}
+	nftContract, err := c.contractClient.GetNftContract(ctx, header, stakeManager)
+	if err != nil {
+		return fmt.Errorf("failed to get nft contract: %v", err)
+	}
+	kkub, err := c.contractClient.GetKKUB(ctx, header, stakeManager)
+	if err != nil {
+		return fmt.Errorf("failed to get kkub: %v", err)
+	}
+	slashThreshold, err := c.contractClient.GetSlashThreshold(ctx, header, slashManager)
+	if err != nil {
+		return fmt.Errorf("failed to get slash threshold: %v", err)
+	}
+	slashEpochSize, err := c.contractClient.GetSlashEpochSize(ctx, header, slashManager)
+	if err != nil {
+		return fmt.Errorf("failed to get slash epoch size: %v", err)
+	}
+	soloSlashRate, err := c.contractClient.GetSoloSlashRate(ctx, header, stakeManagerStorage)
+	if err != nil {
+		return fmt.Errorf("failed to get solo slash rate: %v", err)
+	}
+	params := lausanne.LausanneParams{
+		StakeManagerV2:        stakeManager,
+		StakeManagerStorageV2: stakeManagerStorage,
+		StakeManagerVault:     stakeManagerVault,
+		SlashManagerV2:        slashManager,
+		NftContract:           nftContract,
+		KKub:                  kkub,
+		SlashThreshold:        slashThreshold,
+		SlashEpochSize:        slashEpochSize,
+		SoloSlashRate:         soloSlashRate,
+	}
+
+	fmt.Println("params", params)
+
+	instruction, err := lausanne.New(params)
+	if err != nil {
+		return fmt.Errorf("failed to create lausanne instruction: %v", err)
+	}
+	hardfork.ApplyHardfork(state, instruction)
+	log.Info("⭐️ Lausanne Started", "number", header.Number, "name", instruction.Name, "stakeManagerStorage", stakeManagerStorage, "stakeManager", stakeManager, "slashManager", slashManager, "nftContract", nftContract, "kkub", kkub, "slashThreshold", slashThreshold, "slashEpochSize", slashEpochSize, "soloSlashRate", soloSlashRate)
+	return nil
 }
 
 // SetEthAPI injects the EthAPI so the engine can fetch block headers for validator selection.
