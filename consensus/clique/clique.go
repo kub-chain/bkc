@@ -852,12 +852,6 @@ func (c *Clique) Finalize(chain consensus.ChainHeaderReader, header *types.Heade
 		log.Info("⭐️ POS Started", "number", header.Number, "validatorContract", validatorContract)
 	}
 
-	bal := st.GetBalance(consensus.SystemAddress)
-	if bal.Sign() > 0 {
-		st.SubBalance(consensus.SystemAddress, bal, tracing.BalanceChangeUnspecified)
-		st.AddBalance(header.Coinbase, bal, tracing.BalanceIncreaseRewardTransactionFee)
-	}
-
 	cx := chainContext{ChainHeaderReader: chain, clique: c}
 	txs := make([]*types.Transaction, 0)
 	var sysReceipts []*types.Receipt

@@ -588,7 +588,11 @@ func (st *stateTransition) execute() (*ExecutionResult, error) {
 		// are 0. This avoids a negative effectiveTip being applied to
 		// the coinbase when simulating calls.
 	} else if st.evm.ChainConfig().IsChaophraya(st.evm.Context.BlockNumber) {
-		gasPriceU256, _ := uint256.FromBig(effectiveTip)
+		// BKC PoSA: sender was charged the full msg.GasPrice in buyGas, so the
+		// system contract must receive the full gasPrice-based fee (not the
+		// post-baseFee tip). This keeps fee accounting conserved and is robust
+		// even if London were ever toggled on a BKC chain.
+		gasPriceU256, _ := uint256.FromBig(msg.GasPrice)
 		fee := new(uint256.Int).SetUint64(st.gasUsed())
 		fee.Mul(fee, gasPriceU256)
 		st.state.AddBalance(consensus.SystemAddress, fee, tracing.BalanceIncreaseRewardTransactionFee)

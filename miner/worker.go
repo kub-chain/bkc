@@ -418,7 +418,16 @@ func (miner *Miner) applyTransaction(env *environment, tx *types.Transaction) (*
 		env.gasPool.Set(gp)
 		return nil, err
 	}
-	env.header.GasUsed = env.gasPool.Used()
+	// Post-Chaophraya, prepareEnv reserves params.SystemTxsGas in the gas pool
+	// for system txs appended in Finalize. gp.Used() includes that reservation,
+	// which would inflate header.GasUsed and diverge from the verifier (which
+	// does not reserve). Subtract the reservation back out so header.GasUsed
+	// reflects only gas actually consumed by user txs.
+	used := env.gasPool.Used()
+	if miner.chainConfig.IsChaophraya(env.header.Number) {
+		used -= params.SystemTxsGas
+	}
+	env.header.GasUsed = used
 	return receipt, nil
 }
 

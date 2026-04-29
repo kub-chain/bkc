@@ -213,10 +213,10 @@ var (
 		GrayGlacierBlock:       nil,
 		MergeNetsplitBlock:     nil,
 		// Time-based post-Merge forks: all nil — BKC is PoSA, not beacon PoS
-		ShanghaiTime:  nil,
-		CancunTime:    nil,
-		PragueTime:    nil,
-		OsakaTime:     nil,
+		ShanghaiTime: nil,
+		CancunTime:   nil,
+		PragueTime:   nil,
+		OsakaTime:    nil,
 		Clique: &CliqueConfig{
 			Period: 5,
 			Epoch:  200,
@@ -497,12 +497,12 @@ var (
 
 // NetworkNames are user friendly names to use in the chain spec banner.
 var NetworkNames = map[string]string{
-	MainnetChainConfig.ChainID.String():        "mainnet",
-	SepoliaChainConfig.ChainID.String():        "sepolia",
-	HoleskyChainConfig.ChainID.String():        "holesky",
-	HoodiChainConfig.ChainID.String():          "hoodi",
-	BitkubMainnetChainConfig.ChainID.String():  "bitkub-mainnet",
-	BitkubTestnetChainConfig.ChainID.String():  "bitkub-testnet",
+	MainnetChainConfig.ChainID.String():       "mainnet",
+	SepoliaChainConfig.ChainID.String():       "sepolia",
+	HoleskyChainConfig.ChainID.String():       "holesky",
+	HoodiChainConfig.ChainID.String():         "hoodi",
+	BitkubMainnetChainConfig.ChainID.String(): "bitkub-mainnet",
+	BitkubTestnetChainConfig.ChainID.String(): "bitkub-testnet",
 }
 
 // BaselConfig represents the configuration for the Basel BKC hardfork.
@@ -543,12 +543,12 @@ type ChainConfig struct {
 	LausanneBlock          *big.Int     `json:"lausanneBlock,omitempty"`          // Lausanne switch block — BKC hardfork (nil = no fork)
 	BaselBlock             *BaselConfig `json:"baselBlock,omitempty"`             // Basel config — changes block period (nil = no fork)
 
-	MuirGlacierBlock    *big.Int `json:"muirGlacierBlock,omitempty"`    // Eip-2384 (bomb delay) switch block (nil = no fork, 0 = already activated)
-	BerlinBlock         *big.Int `json:"berlinBlock,omitempty"`         // Berlin switch block (nil = no fork, 0 = already on berlin)
-	LondonBlock         *big.Int `json:"londonBlock,omitempty"`         // London switch block (nil = no fork, 0 = already on london)
-	ArrowGlacierBlock   *big.Int `json:"arrowGlacierBlock,omitempty"`   // Eip-4345 (bomb delay) switch block (nil = no fork, 0 = already activated)
-	GrayGlacierBlock    *big.Int `json:"grayGlacierBlock,omitempty"`    // Eip-5133 (bomb delay) switch block (nil = no fork, 0 = already activated)
-	MergeNetsplitBlock  *big.Int `json:"mergeNetsplitBlock,omitempty"`  // Virtual fork after The Merge to use as a network splitter
+	MuirGlacierBlock   *big.Int `json:"muirGlacierBlock,omitempty"`   // Eip-2384 (bomb delay) switch block (nil = no fork, 0 = already activated)
+	BerlinBlock        *big.Int `json:"berlinBlock,omitempty"`        // Berlin switch block (nil = no fork, 0 = already on berlin)
+	LondonBlock        *big.Int `json:"londonBlock,omitempty"`        // London switch block (nil = no fork, 0 = already on london)
+	ArrowGlacierBlock  *big.Int `json:"arrowGlacierBlock,omitempty"`  // Eip-4345 (bomb delay) switch block (nil = no fork, 0 = already activated)
+	GrayGlacierBlock   *big.Int `json:"grayGlacierBlock,omitempty"`   // Eip-5133 (bomb delay) switch block (nil = no fork, 0 = already activated)
+	MergeNetsplitBlock *big.Int `json:"mergeNetsplitBlock,omitempty"` // Virtual fork after The Merge to use as a network splitter
 
 	// Fork scheduling was switched from blocks to timestamps here
 
@@ -1077,15 +1077,21 @@ func (c *ChainConfig) CheckConfigForkOrder() error {
 		{name: "constantinopleBlock", block: c.ConstantinopleBlock},
 		{name: "petersburgBlock", block: c.PetersburgBlock},
 		{name: "istanbulBlock", block: c.IstanbulBlock},
+		// BKC hardforks — come after all upstream pre-merge block forks
+		{name: "erawanBlock", block: c.ErawanBlock, optional: true},
+		{name: "chaophrayaBlock", block: c.ChaophrayaBlock, optional: true},
+		{name: "lausanneBlock", block: c.LausanneBlock, optional: true},
+		{name: "baselBlock", block: func() *big.Int {
+			if c.BaselBlock != nil {
+				return c.BaselBlock.Block
+			}
+			return nil
+		}(), optional: true},
 		{name: "muirGlacierBlock", block: c.MuirGlacierBlock, optional: true},
 		{name: "berlinBlock", block: c.BerlinBlock},
 		{name: "londonBlock", block: c.LondonBlock},
 		{name: "arrowGlacierBlock", block: c.ArrowGlacierBlock, optional: true},
 		{name: "grayGlacierBlock", block: c.GrayGlacierBlock, optional: true},
-		// BKC hardforks — come after all upstream pre-merge block forks
-		{name: "erawanBlock", block: c.ErawanBlock, optional: true},
-		{name: "chaophrayaBlock", block: c.ChaophrayaBlock, optional: true},
-		{name: "lausanneBlock", block: c.LausanneBlock, optional: true},
 		{name: "mergeNetsplitBlock", block: c.MergeNetsplitBlock, optional: true},
 		{name: "shanghaiTime", timestamp: c.ShanghaiTime},
 		{name: "cancunTime", timestamp: c.CancunTime, optional: true},
@@ -1547,11 +1553,11 @@ type Rules struct {
 	IsEIP2929, IsEIP4762                                    bool
 	IsByzantium, IsConstantinople, IsPetersburg, IsIstanbul bool
 	// BKC-specific fork rules
-	IsErawan, IsChaophraya, IsChaophrayaBangkok             bool
-	IsLausanne, IsBasel                                     bool
-	IsBerlin, IsLondon                                      bool
-	IsMerge, IsShanghai, IsCancun, IsPrague, IsOsaka        bool
-	IsAmsterdam, IsUBT                                      bool
+	IsErawan, IsChaophraya, IsChaophrayaBangkok      bool
+	IsLausanne, IsBasel                              bool
+	IsBerlin, IsLondon                               bool
+	IsMerge, IsShanghai, IsCancun, IsPrague, IsOsaka bool
+	IsAmsterdam, IsUBT                               bool
 }
 
 // Rules ensures c's ChainID is not nil.
