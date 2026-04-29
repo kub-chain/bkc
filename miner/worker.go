@@ -354,10 +354,7 @@ func (miner *Miner) makeEnv(parent *types.Header, header *types.Header, coinbase
 		witness:  state.Witness(),
 		evm:      vm.NewEVM(core.NewEVMBlockContext(header, miner.chain, &coinbase), state, miner.chainConfig, vm.Config{}),
 	}
-	// Reserve gas for Chaophraya system transactions appended during Finalize.
-	if miner.chainConfig.IsChaophraya(header.Number) {
-		env.gasPool.SubGas(params.SystemTxsGas)
-	}
+
 	return env, nil
 }
 
@@ -424,15 +421,19 @@ func (miner *Miner) applyTransaction(env *environment, tx *types.Transaction) (*
 	// does not reserve). Subtract the reservation back out so header.GasUsed
 	// reflects only gas actually consumed by user txs.
 	used := env.gasPool.Used()
-	if miner.chainConfig.IsChaophraya(env.header.Number) {
-		used -= params.SystemTxsGas
-	}
+
 	env.header.GasUsed = used
 	return receipt, nil
 }
 
 func (miner *Miner) commitTransactions(ctx context.Context, env *environment, plainTxs, blobTxs *transactionsByPriceAndNonce, interrupt *atomic.Int32) error {
 	ctx, _, spanEnd := telemetry.StartSpan(ctx, "miner.commitTransactions")
+	if env.gasPool == nil {
+		if miner.chain.Config().IsChaophraya(env.header.Number) {
+			env.gasPool.SubGas(params.SystemTxsGas)
+		}
+	}
+
 	defer spanEnd(nil)
 	isCancun := miner.chainConfig.IsCancun(env.header.Number, env.header.Time)
 	for {
