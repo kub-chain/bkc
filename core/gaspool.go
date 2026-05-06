@@ -26,6 +26,7 @@ import (
 type GasPool struct {
 	remaining      uint64
 	initial        uint64
+	reserved       uint64 // gas reserved for system txs; excluded from Used()
 	cumulativeUsed uint64
 }
 
@@ -35,6 +36,17 @@ func NewGasPool(amount uint64) *GasPool {
 		remaining: amount,
 		initial:   amount,
 	}
+}
+
+// Reserve sets aside gas for system txs. The reserved amount is subtracted
+// from remaining but excluded from Used(), so header.GasUsed only reflects
+// user tx gas.
+func (gp *GasPool) Reserve(amount uint64) error {
+	if err := gp.SubGas(amount); err != nil {
+		return err
+	}
+	gp.reserved += amount
+	return nil
 }
 
 // SubGas deducts the given amount from the pool if enough gas is
@@ -78,12 +90,12 @@ func (gp *GasPool) CumulativeUsed() uint64 {
 	return gp.cumulativeUsed
 }
 
-// Used returns the amount of consumed gas.
+// Used returns the amount of gas consumed by user txs (excluding reserved system gas).
 func (gp *GasPool) Used() uint64 {
-	if gp.initial < gp.remaining {
+	if gp.initial < gp.remaining+gp.reserved {
 		panic("gas used underflow")
 	}
-	return gp.initial - gp.remaining
+	return gp.initial - gp.remaining - gp.reserved
 }
 
 // Snapshot returns the deep-copied object as the snapshot.
@@ -91,6 +103,7 @@ func (gp *GasPool) Snapshot() *GasPool {
 	return &GasPool{
 		initial:        gp.initial,
 		remaining:      gp.remaining,
+		reserved:       gp.reserved,
 		cumulativeUsed: gp.cumulativeUsed,
 	}
 }
@@ -99,9 +112,10 @@ func (gp *GasPool) Snapshot() *GasPool {
 func (gp *GasPool) Set(other *GasPool) {
 	gp.initial = other.initial
 	gp.remaining = other.remaining
+	gp.reserved = other.reserved
 	gp.cumulativeUsed = other.cumulativeUsed
 }
 
 func (gp *GasPool) String() string {
-	return fmt.Sprintf("initial: %d, remaining: %d, cumulative used: %d", gp.initial, gp.remaining, gp.cumulativeUsed)
+	return fmt.Sprintf("initial: %d, remaining: %d, reserved: %d, cumulative used: %d", gp.initial, gp.remaining, gp.reserved, gp.cumulativeUsed)
 }

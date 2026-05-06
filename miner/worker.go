@@ -349,7 +349,6 @@ func (miner *Miner) makeEnv(parent *types.Header, header *types.Header, coinbase
 		state:    state,
 		size:     uint64(header.Size()),
 		coinbase: coinbase,
-		gasPool:  core.NewGasPool(header.GasLimit),
 		header:   header,
 		witness:  state.Witness(),
 		evm:      vm.NewEVM(core.NewEVMBlockContext(header, miner.chain, &coinbase), state, miner.chainConfig, vm.Config{}),
@@ -415,11 +414,6 @@ func (miner *Miner) applyTransaction(env *environment, tx *types.Transaction) (*
 		env.gasPool.Set(gp)
 		return nil, err
 	}
-	// Post-Chaophraya, prepareEnv reserves params.SystemTxsGas in the gas pool
-	// for system txs appended in Finalize. gp.Used() includes that reservation,
-	// which would inflate header.GasUsed and diverge from the verifier (which
-	// does not reserve). Subtract the reservation back out so header.GasUsed
-	// reflects only gas actually consumed by user txs.
 	used := env.gasPool.Used()
 
 	env.header.GasUsed = used
@@ -428,13 +422,14 @@ func (miner *Miner) applyTransaction(env *environment, tx *types.Transaction) (*
 
 func (miner *Miner) commitTransactions(ctx context.Context, env *environment, plainTxs, blobTxs *transactionsByPriceAndNonce, interrupt *atomic.Int32) error {
 	ctx, _, spanEnd := telemetry.StartSpan(ctx, "miner.commitTransactions")
-	if env.gasPool == nil {
-		if miner.chain.Config().IsChaophraya(env.header.Number) {
-			env.gasPool.SubGas(params.SystemTxsGas)
-		}
-	}
 
 	defer spanEnd(nil)
+	if env.gasPool == nil {
+		env.gasPool = core.NewGasPool(env.header.GasLimit)
+		if miner.chainConfig.IsChaophraya(env.header.Number) {
+			env.gasPool.Reserve(params.SystemTxsGas)
+		}
+	}
 	isCancun := miner.chainConfig.IsCancun(env.header.Number, env.header.Time)
 	for {
 		// Check interruption signal and abort building if it's fired.

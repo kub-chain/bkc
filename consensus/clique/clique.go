@@ -1049,8 +1049,6 @@ func (c *Clique) applyLausanneHardfork(header *types.Header, state *state.StateD
 		SoloSlashRate:         soloSlashRate,
 	}
 
-	fmt.Println("params", params)
-
 	instruction, err := lausanne.New(params)
 	if err != nil {
 		return fmt.Errorf("failed to create lausanne instruction: %v", err)
