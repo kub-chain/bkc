@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core"
@@ -662,4 +663,43 @@ func handleBlockRangeUpdate(backend Backend, msg Decoder, peer *Peer) error {
 	// We don't do anything with these messages for now, just store them on the peer.
 	peer.lastRange.Store(&update)
 	return nil
+}
+
+// handleNewBlockHashes is the inbound handler for the legacy NewBlockHashes
+// message. Used by PoSA private networks to gossip block availability without
+// a consensus client. On non-PoSA chains the message is never registered.
+func handleNewBlockHashes(backend Backend, msg Decoder, peer *Peer) error {
+	ann := new(NewBlockHashesPacket)
+	if err := msg.Decode(ann); err != nil {
+		return fmt.Errorf("decode NewBlockHashes: %w", err)
+	}
+	for _, block := range *ann {
+		peer.MarkBlock(block.Hash)
+	}
+	return backend.Handle(peer, ann)
+}
+
+// handleNewBlock is the inbound handler for the legacy NewBlock message. See
+// handleNewBlockHashes for gating notes.
+func handleNewBlock(backend Backend, msg Decoder, peer *Peer) error {
+	ann := new(NewBlockPacket)
+	if err := msg.Decode(ann); err != nil {
+		return fmt.Errorf("decode NewBlock: %w", err)
+	}
+	if err := ann.sanityCheck(); err != nil {
+		return err
+	}
+	if hash := types.CalcUncleHash(ann.Block.Uncles()); hash != ann.Block.UncleHash() {
+		log.Warn("Propagated block has invalid uncles", "have", hash, "exp", ann.Block.UncleHash())
+		return nil
+	}
+	if hash := types.DeriveSha(ann.Block.Transactions(), trie.NewStackTrie(nil)); hash != ann.Block.TxHash() {
+		log.Warn("Propagated block has invalid body", "have", hash, "exp", ann.Block.TxHash())
+		return nil
+	}
+	ann.Block.ReceivedAt = time.Now()
+	ann.Block.ReceivedFrom = peer
+
+	peer.MarkBlock(ann.Block.Hash())
+	return backend.Handle(peer, ann)
 }

@@ -123,6 +123,7 @@ type handler struct {
 
 	downloader     *downloader.Downloader
 	txFetcher      *fetcher.TxFetcher
+	blockFetcher   *fetcher.BlockFetcher // PoSA legacy block-gossip fetcher; nil on non-PoSA chains
 	peers          *peerSet
 	txBroadcastKey [16]byte
 
@@ -189,6 +190,32 @@ func newHandler(config *handlerConfig) (*handler, error) {
 		return nil
 	}
 	h.txFetcher = fetcher.NewTxFetcher(h.chain, validateMeta, addTxs, fetchTx, h.removePeer)
+
+	// On PoSA chains, set up the legacy block-gossip fetcher so peers can sync
+	// without an engine API. The callbacks below close over h, but BroadcastBlock
+	// is gated on usesLegacyBlockGossip so it's safe to wire unconditionally.
+	if h.chain.Config().Clique != nil {
+		getBlockByHash := func(hash common.Hash) *types.Block {
+			return h.chain.GetBlockByHash(hash)
+		}
+		verifyHeader := func(header *types.Header) error {
+			return h.chain.Engine().VerifyHeader(h.chain, header)
+		}
+		chainHeight := func() uint64 {
+			return h.chain.CurrentBlock().Number.Uint64()
+		}
+		h.blockFetcher = fetcher.NewBlockFetcher(
+			false, // not light
+			h.chain.GetHeaderByHash,
+			getBlockByHash,
+			verifyHeader,
+			h.BroadcastBlock,
+			chainHeight,
+			h.chain.InsertHeaderChain,
+			h.chain.InsertChain,
+			h.removePeer,
+		)
+	}
 	return h, nil
 }
 
@@ -293,6 +320,11 @@ func (h *handler) runEthPeer(peer *eth.Peer, handler eth.Handler) error {
 	// Propagate existing transactions. new transactions appearing
 	// after this will be sent via broadcasts.
 	h.syncTransactions(peer)
+
+	// On PoSA chains, trigger a beacon-driven catch-up if the peer is far
+	// ahead of us. Incremental gossip handles the common case; this covers
+	// reconnects after long downtime.
+	h.syncWithPeer(peer)
 
 	// Create a notification channel for pending requests if the peer goes down
 	dead := make(chan struct{})
@@ -423,6 +455,16 @@ func (h *handler) Start(maxPeers int) {
 	h.blockRange = newBlockRangeState(h.chain, h.eventMux)
 	go h.blockRangeLoop(h.blockRange)
 
+	// PoSA legacy block gossip: broadcast newly imported / mined blocks to
+	// peers via the eth/66-style NewBlock + NewBlockHashes messages. Gated
+	// to clique-based chains; mainline post-merge chains rely on the engine
+	// API instead.
+	if h.usesLegacyBlockGossip() {
+		h.wg.Add(1)
+		go h.minedBroadcastLoop()
+		h.blockFetcher.Start()
+	}
+
 	// start sync handlers
 	h.txFetcher.Start()
 
@@ -431,10 +473,71 @@ func (h *handler) Start(maxPeers int) {
 	go h.protoTracker()
 }
 
+// usesLegacyBlockGossip reports whether this chain drives block propagation
+// via the legacy eth/66 NewBlock messages (PoSA private networks) rather than
+// the engine API (mainnet/holesky/sepolia).
+func (h *handler) usesLegacyBlockGossip() bool {
+	return h.chain.Config().Clique != nil
+}
+
+// BroadcastBlock either propagates a full block to a subset of peers or
+// announces its availability via NewBlockHashes, depending on `propagate`.
+// Used only on PoSA chains; see usesLegacyBlockGossip.
+func (h *handler) BroadcastBlock(block *types.Block, propagate bool) {
+	hash := block.Hash()
+	peers := h.peers.peersWithoutBlock(hash)
+
+	if propagate {
+		// PoSA fork-choice is snapshot-based; TD is wire-format only and
+		// the receiver does not use it. Geth post-merge no longer tracks TD.
+		transfer := peers[:int(math.Sqrt(float64(len(peers))))]
+		for _, peer := range transfer {
+			peer.AsyncSendNewBlock(block, nil)
+		}
+		log.Trace("Propagated block", "hash", hash, "recipients", len(transfer), "duration", common.PrettyDuration(time.Since(block.ReceivedAt)))
+		return
+	}
+	if h.chain.HasBlock(hash, block.NumberU64()) {
+		for _, peer := range peers {
+			peer.AsyncSendNewBlockHash(block)
+		}
+		log.Trace("Announced block", "hash", hash, "recipients", len(peers), "duration", common.PrettyDuration(time.Since(block.ReceivedAt)))
+	}
+}
+
+// minedBroadcastLoop subscribes to chain-head events and propagates new heads
+// to peers via the legacy block-gossip path. Runs only on PoSA chains.
+func (h *handler) minedBroadcastLoop() {
+	defer h.wg.Done()
+
+	headCh := make(chan core.ChainHeadEvent, chainHeadChanSize)
+	headSub := h.chain.SubscribeChainHeadEvent(headCh)
+	defer headSub.Unsubscribe()
+
+	for {
+		select {
+		case ev := <-headCh:
+			block := h.chain.GetBlock(ev.Header.Hash(), ev.Header.Number.Uint64())
+			if block == nil {
+				continue
+			}
+			h.BroadcastBlock(block, true)  // propagate to a subset of peers
+			h.BroadcastBlock(block, false) // announce to the rest
+		case <-headSub.Err():
+			return
+		case <-h.quitSync:
+			return
+		}
+	}
+}
+
 func (h *handler) Stop() {
 	h.txsSub.Unsubscribe() // quits txBroadcastLoop
 	h.blockRange.stop()
 	h.txFetcher.Stop()
+	if h.blockFetcher != nil {
+		h.blockFetcher.Stop()
+	}
 	h.downloader.Terminate()
 
 	// Quit chainSync and txsync64.

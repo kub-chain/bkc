@@ -23,6 +23,7 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/eth/protocols/eth"
 	"github.com/ethereum/go-ethereum/eth/protocols/snap"
 	"github.com/ethereum/go-ethereum/p2p"
@@ -198,6 +199,21 @@ func (ps *peerSet) all() []*ethPeer {
 	defer ps.lock.RUnlock()
 
 	return slices.Collect(maps.Values(ps.peers))
+}
+
+// peersWithoutBlock returns the set of peers that do not yet know the given
+// block. Used by the PoSA legacy block-gossip path.
+func (ps *peerSet) peersWithoutBlock(hash common.Hash) []*ethPeer {
+	ps.lock.RLock()
+	defer ps.lock.RUnlock()
+
+	out := make([]*ethPeer, 0, len(ps.peers))
+	for _, p := range ps.peers {
+		if !p.KnownBlock(hash) {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // len returns if the current number of `eth` peers in the set. Since the `snap`

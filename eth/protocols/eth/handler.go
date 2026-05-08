@@ -169,7 +169,13 @@ type Decoder interface {
 	Decode(val interface{}) error
 }
 
+// Note: NewBlockMsg / NewBlockHashesMsg are registered for the legacy
+// PoSA block-gossip path. The eth Backend implementation is responsible
+// for ignoring them on non-PoSA chains (mainnet/holesky/sepolia drive
+// block propagation through the engine API instead).
 var eth69 = map[uint64]msgHandler{
+	NewBlockHashesMsg:             handleNewBlockHashes,
+	NewBlockMsg:                   handleNewBlock,
 	TransactionsMsg:               handleTransactions,
 	NewPooledTransactionHashesMsg: handleNewPooledTransactionHashes,
 	GetBlockHeadersMsg:            handleGetBlockHeaders,
@@ -184,6 +190,8 @@ var eth69 = map[uint64]msgHandler{
 }
 
 var eth70 = map[uint64]msgHandler{
+	NewBlockHashesMsg:             handleNewBlockHashes,
+	NewBlockMsg:                   handleNewBlock,
 	TransactionsMsg:               handleTransactions,
 	NewPooledTransactionHashesMsg: handleNewPooledTransactionHashes,
 	GetBlockHeadersMsg:            handleGetBlockHeaders,
