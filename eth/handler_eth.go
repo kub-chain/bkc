@@ -127,12 +127,27 @@ func (h *ethHandler) handleBlockAnnounces(peer *eth.Peer, hashes []common.Hash, 
 // block broadcast for the local node to process. The TD field is part of the wire
 // format for compatibility but is not used for fork-choice on PoSA chains; the
 // snapshot-based clique engine drives canonicalisation through chain insertion.
+//
+// For eth/66 peers (which never send BlockRangeUpdate), we also use the
+// announced TD to refresh peer.SetHead so the catch-up loop has a fresh
+// target. eth/69+ peers update through BlockRangeUpdate independently.
 func (h *ethHandler) handleBlockBroadcast(peer *eth.Peer, block *types.Block, td *big.Int) error {
 	if h.blockFetcher == nil {
 		return nil
 	}
 	// Schedule the block for import
-	return h.blockFetcher.Enqueue(peer.ID(), block)
+	if err := h.blockFetcher.Enqueue(peer.ID(), block); err != nil {
+		return err
+	}
+	// Refresh peer head from broadcast TD so the eth/66 catch-up loop
+	// sees a moving target as the peer mines.
+	if td != nil {
+		_, peerTD := peer.Head()
+		if td.Cmp(peerTD) > 0 {
+			peer.SetHead(block.Hash(), td)
+		}
+	}
+	return nil
 }
 
 // handleTransactions marks all given transactions as known to the peer

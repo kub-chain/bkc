@@ -30,6 +30,7 @@ import (
 
 // Constants to match up protocol versions and messages
 const (
+	ETH66 = 66
 	ETH69 = 69
 	ETH70 = 70
 )
@@ -39,12 +40,14 @@ const (
 const ProtocolName = "eth"
 
 // ProtocolVersions are the supported versions of the `eth` protocol (first
-// is primary).
-var ProtocolVersions = []uint{ETH70, ETH69}
+// is primary). ETH66 is retained for compatibility with the old (pre-merge)
+// BKC geth, which only advertises eth/66.
+var ProtocolVersions = []uint{ETH70, ETH69, ETH66}
 
 // protocolLengths are the number of implemented message corresponding to
-// different protocol versions.
-var protocolLengths = map[uint]uint64{ETH69: 18, ETH70: 18}
+// different protocol versions. ETH66 has 17 message codes (includes
+// GetNodeData/NodeData at 0x0d/0x0e). ETH69+ dropped those.
+var protocolLengths = map[uint]uint64{ETH66: 17, ETH69: 18, ETH70: 18}
 
 // maxMessageSize is the maximum cap on the size of a protocol message.
 const maxMessageSize = 10 * 1024 * 1024
@@ -64,6 +67,11 @@ const (
 	NewPooledTransactionHashesMsg = 0x08
 	GetPooledTransactionsMsg      = 0x09
 	PooledTransactionsMsg         = 0x0a
+	// GetNodeDataMsg / NodeDataMsg are eth/66-only. Removed in eth/67.
+	// Kept here to register no-op handlers so eth/66 peers don't get
+	// dropped for sending these messages.
+	GetNodeDataMsg                = 0x0d
+	NodeDataMsg                   = 0x0e
 	GetReceiptsMsg                = 0x0f
 	ReceiptsMsg                   = 0x10
 	BlockRangeUpdateMsg           = 0x11
@@ -97,6 +105,18 @@ type StatusPacket struct {
 	EarliestBlock   uint64
 	LatestBlock     uint64
 	LatestBlockHash common.Hash
+}
+
+// StatusPacket66 is the legacy eth/66 status packet with TD + Head fields.
+// Used for back-compat with pre-merge geth. eth/69+ replaced TD/Head with
+// the EarliestBlock/LatestBlock/LatestBlockHash trio above.
+type StatusPacket66 struct {
+	ProtocolVersion uint32
+	NetworkID       uint64
+	TD              *big.Int
+	Head            common.Hash
+	Genesis         common.Hash
+	ForkID          forkid.ID
 }
 
 // TransactionsPacket is the network packet for broadcasting new transactions.
@@ -253,6 +273,29 @@ type NewPooledTransactionHashesPacket struct {
 	Hashes []common.Hash
 }
 
+// NewPooledTransactionHashesPacket66 is the eth/66 transaction announcement
+// packet — just a flat list of hashes (no types/sizes; that came in eth/68).
+type NewPooledTransactionHashesPacket66 []common.Hash
+
+// GetNodeDataRequest is the eth/66 node-data query (state trie nodes by hash).
+// eth/67 dropped this; eth/69+ never had it.
+type GetNodeDataRequest []common.Hash
+
+// GetNodeDataPacket is the eth/66 node-data query with request ID wrapping.
+type GetNodeDataPacket struct {
+	RequestId uint64
+	GetNodeDataRequest
+}
+
+// NodeDataResponse is the eth/66 node-data response (state trie node bytes).
+type NodeDataResponse [][]byte
+
+// NodeDataPacket is the eth/66 node-data response with request ID wrapping.
+type NodeDataPacket struct {
+	RequestId uint64
+	NodeDataResponse
+}
+
 // GetPooledTransactionsRequest represents a transaction query.
 type GetPooledTransactionsRequest []common.Hash
 
@@ -372,6 +415,19 @@ func (*ReceiptsRLPResponse) Kind() byte   { return ReceiptsMsg }
 
 func (*BlockRangeUpdatePacket) Name() string { return "BlockRangeUpdate" }
 func (*BlockRangeUpdatePacket) Kind() byte   { return BlockRangeUpdateMsg }
+
+// eth/66 legacy packets.
+func (*StatusPacket66) Name() string { return "Status" }
+func (*StatusPacket66) Kind() byte   { return StatusMsg }
+
+func (*NewPooledTransactionHashesPacket66) Name() string { return "NewPooledTransactionHashes" }
+func (*NewPooledTransactionHashesPacket66) Kind() byte   { return NewPooledTransactionHashesMsg }
+
+func (*GetNodeDataRequest) Name() string { return "GetNodeData" }
+func (*GetNodeDataRequest) Kind() byte   { return GetNodeDataMsg }
+
+func (*NodeDataResponse) Name() string { return "NodeData" }
+func (*NodeDataResponse) Kind() byte   { return NodeDataMsg }
 
 func (*NewBlockHashesPacket) Name() string { return "NewBlockHashes" }
 func (*NewBlockHashesPacket) Kind() byte   { return NewBlockHashesMsg }

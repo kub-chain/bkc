@@ -79,6 +79,12 @@ type Peer struct {
 	version   uint              // Protocol version negotiated
 	lastRange atomic.Pointer[BlockRangeUpdatePacket]
 
+	// eth/66 peers don't speak BlockRangeUpdate; we track their
+	// reported head/TD directly from the legacy Status message.
+	headLock sync.Mutex
+	head     common.Hash
+	td       *big.Int
+
 	txpool      TxPool             // Transaction pool used by the broadcasters for liveness checks
 	knownTxs    *knownCache        // Set of transaction hashes known to be known by this peer
 	txBroadcast chan []common.Hash // Channel used to queue transaction propagation requests
@@ -156,9 +162,44 @@ func (p *Peer) Version() uint {
 }
 
 // BlockRange returns the latest announced block range.
-// This will be nil for peers below protocol version eth/69.
+// For eth/66 peers we synthesize this from the legacy Status TD/Head fields.
 func (p *Peer) BlockRange() *BlockRangeUpdatePacket {
 	return p.lastRange.Load()
+}
+
+// Head returns the peer's last known head hash and total difficulty.
+// Populated only for eth/66 peers; eth/69+ peers have BlockRange() instead.
+func (p *Peer) Head() (common.Hash, *big.Int) {
+	p.headLock.Lock()
+	defer p.headLock.Unlock()
+	td := new(big.Int)
+	if p.td != nil {
+		td.Set(p.td)
+	}
+	return p.head, td
+}
+
+// SetHead updates the peer's head hash and total difficulty (eth/66 path).
+// Also refreshes the synthesized BlockRange so the catch-up loop sees a
+// current target as the peer mines new blocks.
+func (p *Peer) SetHead(hash common.Hash, td *big.Int) {
+	p.headLock.Lock()
+	p.head = hash
+	if td != nil {
+		if p.td == nil {
+			p.td = new(big.Int)
+		}
+		p.td.Set(td)
+	}
+	p.headLock.Unlock()
+
+	if td != nil {
+		p.lastRange.Store(&BlockRangeUpdatePacket{
+			EarliestBlock:   0,
+			LatestBlock:     td.Uint64(),
+			LatestBlockHash: hash,
+		})
+	}
 }
 
 // KnownTransaction returns whether peer is known to already have a transaction.

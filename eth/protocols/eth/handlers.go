@@ -28,6 +28,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/log"
+	"github.com/ethereum/go-ethereum/p2p"
 	"github.com/ethereum/go-ethereum/p2p/tracker"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/trie"
@@ -702,4 +703,89 @@ func handleNewBlock(backend Backend, msg Decoder, peer *Peer) error {
 
 	peer.MarkBlock(ann.Block.Hash())
 	return backend.Handle(peer, ann)
+}
+
+// ---------------- eth/66 legacy handlers ----------------
+//
+// These exist purely so eth/66 peers don't get disconnected for sending
+// messages we can't decode under the eth/69+ schema. We don't actively use
+// these paths for sync — chain data flows in via headers/bodies which share
+// the same wire format across all versions — so the implementations are
+// kept minimal.
+
+// handleNewPooledTransactionHashes66 decodes the legacy flat-hash list
+// announcement and feeds it into the tx fetcher with empty types/sizes.
+// The fetcher tolerates nil types/sizes — it just falls back to a generic
+// pull instead of skipping based on size hints.
+func handleNewPooledTransactionHashes66(backend Backend, msg Decoder, peer *Peer) error {
+	if !backend.AcceptTxs() {
+		return nil
+	}
+	ann := new(NewPooledTransactionHashesPacket66)
+	if err := msg.Decode(ann); err != nil {
+		return err
+	}
+	for _, hash := range *ann {
+		peer.MarkTransaction(hash)
+	}
+	// Forward via the modern packet type so the tx-fetcher path stays
+	// uniform. types/sizes are zero-length; fetchers treat that as "fetch
+	// to learn".
+	hashes := []common.Hash(*ann)
+	zeros := make([]byte, len(hashes))
+	sizes := make([]uint32, len(hashes))
+	return backend.Handle(peer, &NewPooledTransactionHashesPacket{
+		Types:  zeros,
+		Sizes:  sizes,
+		Hashes: hashes,
+	})
+}
+
+// handleGetNodeData66 services pre-merge state-trie node requests with an
+// empty response. We never advertise ourselves as serving state nodes via
+// eth/66 — full chain migration goes via geth export/import, not network
+// state sync.
+func handleGetNodeData66(backend Backend, msg Decoder, peer *Peer) error {
+	var query GetNodeDataPacket
+	if err := msg.Decode(&query); err != nil {
+		return err
+	}
+	return p2p.Send(peer.rw, NodeDataMsg, &NodeDataPacket{
+		RequestId:        query.RequestId,
+		NodeDataResponse: NodeDataResponse{},
+	})
+}
+
+// handleNodeData66 silently discards inbound node-data deliveries. We never
+// request them, so any arrivals are unsolicited; dropping is correct.
+func handleNodeData66(backend Backend, msg Decoder, peer *Peer) error {
+	var resp NodeDataPacket
+	if err := msg.Decode(&resp); err != nil {
+		return err
+	}
+	return nil
+}
+
+// handleGetReceipts66 returns an empty receipts response. Pre-merge geth
+// expects bloom-included receipts which the eth/69+ encoder no longer
+// produces; rather than maintain two encoders, we decline to serve receipts
+// over eth/66. Sync via header+body still works.
+func handleGetReceipts66(backend Backend, msg Decoder, peer *Peer) error {
+	var query GetReceiptsPacket69
+	if err := msg.Decode(&query); err != nil {
+		return err
+	}
+	return p2p.Send(peer.rw, ReceiptsMsg, &struct {
+		RequestId uint64
+		List      []rlp.RawValue
+	}{
+		RequestId: query.RequestId,
+		List:      []rlp.RawValue{},
+	})
+}
+
+// handleReceipts66 silently discards inbound receipt deliveries. The
+// catch-up path doesn't request receipts.
+func handleReceipts66(backend Backend, msg Decoder, peer *Peer) error {
+	return nil
 }

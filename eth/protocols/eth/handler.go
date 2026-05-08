@@ -169,6 +169,35 @@ type Decoder interface {
 	Decode(val interface{}) error
 }
 
+// eth66 is the legacy dispatch table used when peering with pre-merge geth.
+// Most handlers are reused from eth/69+: the request-ID wrapping that eth/66
+// introduced is unchanged, and headers/bodies/transactions/new-block packets
+// share wire formats. The legacy-only divergences are:
+//
+//   - NewPooledTransactionHashes is a flat hash list (no types/sizes).
+//   - GetNodeData / NodeData (state trie) only exist in eth/66.
+//   - GetReceipts / Receipts include the legacy bloom field.
+//
+// We stub the legacy GetNodeData/Receipts paths because the catch-up sync
+// in this branch only pulls headers + bodies; full state migration goes via
+// `geth export/import` instead.
+var eth66 = map[uint64]msgHandler{
+	NewBlockHashesMsg:             handleNewBlockHashes,
+	NewBlockMsg:                   handleNewBlock,
+	TransactionsMsg:               handleTransactions,
+	NewPooledTransactionHashesMsg: handleNewPooledTransactionHashes66,
+	GetBlockHeadersMsg:            handleGetBlockHeaders,
+	BlockHeadersMsg:               handleBlockHeaders,
+	GetBlockBodiesMsg:             handleGetBlockBodies,
+	BlockBodiesMsg:                handleBlockBodies,
+	GetPooledTransactionsMsg:      handleGetPooledTransactions,
+	PooledTransactionsMsg:         handlePooledTransactions,
+	GetNodeDataMsg:                handleGetNodeData66,
+	NodeDataMsg:                   handleNodeData66,
+	GetReceiptsMsg:                handleGetReceipts66,
+	ReceiptsMsg:                   handleReceipts66,
+}
+
 // Note: NewBlockMsg / NewBlockHashesMsg are registered for the legacy
 // PoSA block-gossip path. The eth Backend implementation is responsible
 // for ignoring them on non-PoSA chains (mainnet/holesky/sepolia drive
@@ -220,6 +249,8 @@ func handleMessage(backend Backend, peer *Peer) error {
 
 	var handlers map[uint64]msgHandler
 	switch peer.version {
+	case ETH66:
+		handlers = eth66
 	case ETH69:
 		handlers = eth69
 	case ETH70:

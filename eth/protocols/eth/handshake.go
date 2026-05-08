@@ -19,6 +19,7 @@ package eth
 import (
 	"errors"
 	"fmt"
+	"math/big"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -43,6 +44,10 @@ func (p *Peer) Handshake(networkID uint64, chain forkid.Blockchain, rangeMsg Blo
 		forkFilter = forkid.NewFilter(chain)
 	)
 
+	if p.version <= ETH66 {
+		return p.handshake66(networkID, genesis.Hash(), forkID, forkFilter, rangeMsg)
+	}
+
 	errc := make(chan error, 2)
 	go func() {
 		pkt := &StatusPacket{
@@ -61,6 +66,36 @@ func (p *Peer) Handshake(networkID uint64, chain forkid.Blockchain, rangeMsg Blo
 		errc <- p.readStatus(networkID, &status, genesis.Hash(), forkFilter)
 	}()
 
+	return waitForHandshake(errc, p)
+}
+
+// handshake66 performs the legacy eth/66 status exchange (TD + Head fields)
+// for back-compat with pre-merge geth nodes. The peer's lastRange is
+// synthesized from the announced head hash so downstream code that consults
+// peer.BlockRange() keeps working; the LatestBlock number will be filled in
+// once we receive a NewBlock or fetch one header for the announced head hash.
+func (p *Peer) handshake66(networkID uint64, genesis common.Hash, forkID forkid.ID, forkFilter forkid.Filter, rangeMsg BlockRangeUpdatePacket) error {
+	// TD is required by eth/66 for fork choice; clique chains don't track
+	// per-block TD on the new code, so approximate as block number — that's
+	// monotonic enough for old geth's "is this peer ahead of me" heuristic.
+	td := new(big.Int).SetUint64(rangeMsg.LatestBlock)
+
+	errc := make(chan error, 2)
+	go func() {
+		pkt := &StatusPacket66{
+			ProtocolVersion: uint32(p.version),
+			NetworkID:       networkID,
+			TD:              td,
+			Head:            rangeMsg.LatestBlockHash,
+			Genesis:         genesis,
+			ForkID:          forkID,
+		}
+		errc <- p2p.Send(p.rw, StatusMsg, pkt)
+	}()
+	var status StatusPacket66
+	go func() {
+		errc <- p.readStatus66(networkID, &status, genesis, forkFilter, rangeMsg)
+	}()
 	return waitForHandshake(errc, p)
 }
 
@@ -90,6 +125,45 @@ func (p *Peer) readStatus(networkID uint64, status *StatusPacket, genesis common
 		return fmt.Errorf("%w: %v", errInvalidBlockRange, err)
 	}
 	p.lastRange.Store(initRange)
+	return nil
+}
+
+// readStatus66 decodes the legacy eth/66 status packet and synthesizes a
+// BlockRangeUpdatePacket from the announced head hash. LatestBlock is left
+// as 0 because eth/66 status carries only the head hash, not its number;
+// the catch-up path resolves the number via a header request when needed.
+func (p *Peer) readStatus66(networkID uint64, status *StatusPacket66, genesis common.Hash, forkFilter forkid.Filter, ourRange BlockRangeUpdatePacket) error {
+	if err := p.readStatusMsg(status); err != nil {
+		return err
+	}
+	if status.NetworkID != networkID {
+		return fmt.Errorf("%w: %d (!= %d)", errNetworkIDMismatch, status.NetworkID, networkID)
+	}
+	if uint(status.ProtocolVersion) != p.version {
+		return fmt.Errorf("%w: %d (!= %d)", errProtocolVersionMismatch, status.ProtocolVersion, p.version)
+	}
+	if status.Genesis != genesis {
+		return fmt.Errorf("%w: %x (!= %x)", errGenesisMismatch, status.Genesis, genesis)
+	}
+	if err := forkFilter(status.ForkID); err != nil {
+		return fmt.Errorf("%w: %v", errForkIDRejected, err)
+	}
+	if status.TD != nil && status.TD.BitLen() > 100 {
+		return fmt.Errorf("too large total difficulty: bitlen %d", status.TD.BitLen())
+	}
+	p.head, p.td = status.Head, status.TD
+	// Synthesize a BlockRangeUpdatePacket so the rest of the eth handler
+	// (peersWithoutBlock, catch-up loop) treats this peer uniformly. We
+	// don't know the head's number yet, so set LatestBlock to TD as a
+	// proxy — for clique chains TD ≈ block number.
+	if status.TD != nil {
+		latest := status.TD.Uint64()
+		p.lastRange.Store(&BlockRangeUpdatePacket{
+			EarliestBlock:   0,
+			LatestBlock:     latest,
+			LatestBlockHash: status.Head,
+		})
+	}
 	return nil
 }
 
