@@ -717,7 +717,7 @@ func (c *Clique) Prepare(chain consensus.ChainHeaderReader, header *types.Header
 	}
 	header.Extra = header.Extra[:extraVanity]
 
-	//, embed the signer list.
+	// On epoch boundaries (pre-Chaophraya), embed the signer list.
 	if isOnEpochStart(c.config, header.Number) && !chain.Config().IsChaophraya(header.Number) {
 		for _, s := range snap.signers() {
 			header.Extra = append(header.Extra, s[:]...)
@@ -760,6 +760,10 @@ func (c *Clique) Prepare(chain consensus.ChainHeaderReader, header *types.Header
 	if c.config.IsBasel(header.Number) && header.Number.Cmp(new(big.Int).Add(c.config.BaselBlock.Block, common.Big1)) == 0 {
 		var systemContracts *ctypes.SystemContracts
 		_, systemContracts, err = c.contractClient.GetCurrentValidatorsWithSuperNode(header.ParentHash, new(big.Int).SetUint64(number+1))
+		if err != nil {
+			log.Error("GetCurrentValidatorsWithSuperNode (Basel activation)", "err", err)
+			return errors.New("unknown validators")
+		}
 		header.Extra = append(header.Extra, systemContracts.StakeManager.Bytes()...)
 		header.Extra = append(header.Extra, systemContracts.SlashManager.Bytes()...)
 		header.Extra = append(header.Extra, systemContracts.SuperNode.Bytes()...)

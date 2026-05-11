@@ -427,7 +427,13 @@ func (miner *Miner) commitTransactions(ctx context.Context, env *environment, pl
 	if env.gasPool == nil {
 		env.gasPool = core.NewGasPool(env.header.GasLimit)
 		if miner.chainConfig.IsChaophraya(env.header.Number) {
-			env.gasPool.Reserve(params.SystemTxsGas)
+			// On dev/test networks where GasLimit < SystemTxsGas the reserve
+			// would underflow remaining, leaving the pool inconsistent and
+			// crashing later in Used(). Surface the failure here instead.
+			if err := env.gasPool.Reserve(params.SystemTxsGas); err != nil {
+				return fmt.Errorf("reserve system-tx gas (limit=%d, reserve=%d): %w",
+					env.header.GasLimit, params.SystemTxsGas, err)
+			}
 		}
 	}
 	isCancun := miner.chainConfig.IsCancun(env.header.Number, env.header.Time)
