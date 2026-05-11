@@ -882,8 +882,8 @@ func (c *Clique) Finalize(chain consensus.ChainHeaderReader, header *types.Heade
 			log.Error("Finalize: applyBaselHardfork failed", "err", err)
 			return
 		}
-		if err := c.intialSuperNode(validatorId, superNodeAddress, statedb, header, cx, &txs, &sysReceipts, &systemTxs, gasPtr, false, snap); err != nil {
-			log.Error("Finalize: intialSuperNode failed", "err", err)
+		if err := c.initialSuperNode(validatorId, superNodeAddress, statedb, header, cx, &txs, &sysReceipts, &systemTxs, gasPtr, false, snap); err != nil {
+			log.Error("Finalize: initialSuperNode failed", "err", err)
 			return
 		}
 	}
@@ -947,7 +947,7 @@ func (c *Clique) FinalizeAndAssemble(ctx context.Context, chain consensus.ChainH
 			if err != nil {
 				return nil, err
 			}
-			if err := c.intialSuperNode(validatorId, superNodeAddress, statedb, header, cx, &newTxs, &newReceipts, nil, &header.GasUsed, true, snap); err != nil {
+			if err := c.initialSuperNode(validatorId, superNodeAddress, statedb, header, cx, &newTxs, &newReceipts, nil, &header.GasUsed, true, snap); err != nil {
 				return nil, err
 			}
 		}
@@ -1105,7 +1105,7 @@ func (c *Clique) applyBaselHardfork(header *types.Header, state *state.StateDB, 
 	return nextValidatorId, superNodeAddress, nil
 }
 
-func (c *Clique) intialSuperNode(validatorId uint64, superNodeAddress common.Address, state *state.StateDB, header *types.Header, chain ctypes.ChainContext,
+func (c *Clique) initialSuperNode(validatorId uint64, superNodeAddress common.Address, state *state.StateDB, header *types.Header, chain ctypes.ChainContext,
 	txs *[]*types.Transaction, receipts *[]*types.Receipt, receivedTxs *[]*types.Transaction, usedGas *uint64, mining bool, snap *Snapshot) error {
 	return c.contractClient.InitialSuperNode(snap.SystemContracts.StakeManager, validatorId, superNodeAddress, state, header, chain, txs, receipts, receivedTxs, usedGas, mining)
 }
