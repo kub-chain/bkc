@@ -28,7 +28,6 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/log"
-	"github.com/ethereum/go-ethereum/p2p"
 	"github.com/ethereum/go-ethereum/p2p/tracker"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/trie"
@@ -741,51 +740,107 @@ func handleNewPooledTransactionHashes66(backend Backend, msg Decoder, peer *Peer
 	})
 }
 
-// handleGetNodeData66 services pre-merge state-trie node requests with an
-// empty response. We never advertise ourselves as serving state nodes via
-// eth/66 — full chain migration goes via geth export/import, not network
-// state sync.
+// handleGetNodeData66 services eth/66 state-trie node requests.
 func handleGetNodeData66(backend Backend, msg Decoder, peer *Peer) error {
 	var query GetNodeDataPacket
 	if err := msg.Decode(&query); err != nil {
 		return err
 	}
-	return p2p.Send(peer.rw, NodeDataMsg, &NodeDataPacket{
-		RequestId:        query.RequestId,
-		NodeDataResponse: NodeDataResponse{},
-	})
+	response := ServiceGetNodeDataQuery(backend.Chain(), query.GetNodeDataRequest)
+	return peer.ReplyNodeData(query.RequestId, response)
 }
 
-// handleNodeData66 silently discards inbound node-data deliveries. We never
-// request them, so any arrivals are unsolicited; dropping is correct.
-func handleNodeData66(backend Backend, msg Decoder, peer *Peer) error {
-	var resp NodeDataPacket
-	if err := msg.Decode(&resp); err != nil {
-		return err
+// ServiceGetNodeDataQuery assembles the response to a node data query (eth/66).
+// It is exposed to allow external packages to test protocol behavior.
+// Note: this codebase uses path-based trie storage, so only contract code can
+// be served by hash; trie-node-by-hash lookups are not supported.
+func ServiceGetNodeDataQuery(chain *core.BlockChain, query GetNodeDataRequest) [][]byte {
+	var (
+		bytes int
+		nodes [][]byte
+	)
+	for lookups, hash := range query {
+		if bytes >= softResponseLimit || len(nodes) >= maxNodeDataServe ||
+			lookups >= 2*maxNodeDataServe {
+			break
+		}
+		// Try state trie node first (hash-based scheme only); fall back to
+		// contract code lookup, mirroring the old eth/66 behaviour.
+		entry, err := chain.TrieNode(hash)
+		if len(entry) == 0 || err != nil {
+			entry = chain.ContractCodeWithPrefix(hash)
+		}
+		if err == nil && len(entry) > 0 {
+			nodes = append(nodes, entry)
+			bytes += len(entry)
+		}
 	}
-	return nil
+	return nodes
 }
 
-// handleGetReceipts66 returns an empty receipts response. Pre-merge geth
-// expects bloom-included receipts which the eth/69+ encoder no longer
-// produces; rather than maintain two encoders, we decline to serve receipts
-// over eth/66. Sync via header+body still works.
+// handleNodeData66 dispatches an inbound node-data delivery to its pending request.
+func handleNodeData66(backend Backend, msg Decoder, peer *Peer) error {
+	res := new(NodeDataPacket66)
+	if err := msg.Decode(res); err != nil {
+		return fmt.Errorf("NodeData: %w", err)
+	}
+	return peer.dispatchResponse(&Response{
+		id:   res.RequestId,
+		code: NodeDataMsg,
+		Res:  &res.NodeDataPacket,
+	}, nil)
+}
+
+// handleGetReceipts66 services eth/66 receipt requests.
 func handleGetReceipts66(backend Backend, msg Decoder, peer *Peer) error {
 	var query GetReceiptsPacket69
 	if err := msg.Decode(&query); err != nil {
 		return err
 	}
-	return p2p.Send(peer.rw, ReceiptsMsg, &struct {
-		RequestId uint64
-		List      []rlp.RawValue
-	}{
-		RequestId: query.RequestId,
-		List:      []rlp.RawValue{},
-	})
+	response := ServiceGetReceiptsQuery(backend.Chain(), query.GetReceiptsRequest)
+	return peer.ReplyReceiptsRLP(query.RequestId, response)
 }
 
-// handleReceipts66 silently discards inbound receipt deliveries. The
-// catch-up path doesn't request receipts.
+// ServiceGetReceiptsQuery assembles the response to a receipt query (eth/66).
+// It is exposed to allow external packages to test protocol behavior.
+// Receipts are RLP-encoded with the Bloom field included, as required by eth/66.
+func ServiceGetReceiptsQuery(chain *core.BlockChain, query GetReceiptsRequest) []rlp.RawValue {
+	var (
+		bytes    int
+		receipts []rlp.RawValue
+	)
+	for lookups, hash := range query {
+		if bytes >= softResponseLimit || len(receipts) >= maxReceiptsServe ||
+			lookups >= 2*maxReceiptsServe {
+			break
+		}
+		results := chain.GetReceiptsByHash(hash)
+		if results == nil {
+			if header := chain.GetHeaderByHash(hash); header == nil || header.ReceiptHash != types.EmptyRootHash {
+				continue
+			}
+		}
+		if encoded, err := rlp.EncodeToBytes(results); err != nil {
+			log.Error("Failed to encode receipt", "err", err)
+		} else {
+			receipts = append(receipts, encoded)
+			bytes += len(encoded)
+		}
+	}
+	return receipts
+}
+
+// handleReceipts66 dispatches an inbound eth/66 receipt delivery to its
+// pending request. The eth/66 wire format embeds the legacy bloom field, so
+// we deliver the raw per-block RLP slices and let the caller decode if needed.
 func handleReceipts66(backend Backend, msg Decoder, peer *Peer) error {
-	return nil
+	res := new(ReceiptsRLPPacket66)
+	if err := msg.Decode(res); err != nil {
+		return fmt.Errorf("Receipts: %w", err)
+	}
+	return peer.dispatchResponse(&Response{
+		id:   res.RequestId,
+		code: ReceiptsMsg,
+		Res:  &res.ReceiptsRLPPacket,
+	}, nil)
 }

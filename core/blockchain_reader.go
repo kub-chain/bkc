@@ -406,6 +406,16 @@ func (bc *BlockChain) stateRecoverable(root common.Hash) bool {
 	return result
 }
 
+// TrieNode retrieves a trie node by hash. Only meaningful on hash-based trie
+// schemes (HashScheme); returns nil on path-based schemes where nodes are not
+// addressable by hash. Used by the eth/66 GetNodeData handler.
+func (bc *BlockChain) TrieNode(hash common.Hash) ([]byte, error) {
+	if bc.triedb.Scheme() != rawdb.HashScheme {
+		return nil, nil
+	}
+	return rawdb.ReadLegacyTrieNode(bc.db, hash), nil
+}
+
 // ContractCodeWithPrefix retrieves a blob of data associated with a contract
 // hash either from ephemeral in-memory cache, or from persistent storage.
 func (bc *BlockChain) ContractCodeWithPrefix(hash common.Hash) []byte {

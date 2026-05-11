@@ -53,6 +53,10 @@ const (
 	// containing 200+ transactions nowadays, the practical limit will always
 	// be softResponseLimit.
 	maxReceiptsServe = 1024
+
+	// maxNodeDataServe is the maximum number of state trie nodes to serve. This
+	// number is there to limit the number of disk lookups (eth/66 only).
+	maxNodeDataServe = 1024
 )
 
 // Handler is a callback to invoke from an outside runner after the boilerplate

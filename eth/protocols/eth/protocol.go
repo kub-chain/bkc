@@ -70,11 +70,11 @@ const (
 	// GetNodeDataMsg / NodeDataMsg are eth/66-only. Removed in eth/67.
 	// Kept here to register no-op handlers so eth/66 peers don't get
 	// dropped for sending these messages.
-	GetNodeDataMsg                = 0x0d
-	NodeDataMsg                   = 0x0e
-	GetReceiptsMsg                = 0x0f
-	ReceiptsMsg                   = 0x10
-	BlockRangeUpdateMsg           = 0x11
+	GetNodeDataMsg      = 0x0d
+	NodeDataMsg         = 0x0e
+	GetReceiptsMsg      = 0x0f
+	ReceiptsMsg         = 0x10
+	BlockRangeUpdateMsg = 0x11
 )
 
 var (
@@ -266,6 +266,15 @@ type ReceiptsPacket70 struct {
 // ReceiptsRLPResponse is used for receipts, when we already have it encoded
 type ReceiptsRLPResponse []rlp.RawValue
 
+// ReceiptsRLPPacket is the eth/66 receipts payload (pre-encoded, with bloom).
+type ReceiptsRLPPacket []rlp.RawValue
+
+// ReceiptsRLPPacket66 is the eth/66 receipts response with request ID wrapping.
+type ReceiptsRLPPacket66 struct {
+	RequestId uint64
+	ReceiptsRLPPacket
+}
+
 // NewPooledTransactionHashesPacket represents a transaction announcement packet on eth/68 and newer.
 type NewPooledTransactionHashesPacket struct {
 	Types  []byte
@@ -287,13 +296,13 @@ type GetNodeDataPacket struct {
 	GetNodeDataRequest
 }
 
-// NodeDataResponse is the eth/66 node-data response (state trie node bytes).
-type NodeDataResponse [][]byte
+// NodeDataPacket is the network packet for trie node data distribution.
+type NodeDataPacket [][]byte
 
-// NodeDataPacket is the eth/66 node-data response with request ID wrapping.
-type NodeDataPacket struct {
+// NodeDataPacket is the network packet for trie node data distribution over eth/66.
+type NodeDataPacket66 struct {
 	RequestId uint64
-	NodeDataResponse
+	NodeDataPacket
 }
 
 // GetPooledTransactionsRequest represents a transaction query.
@@ -426,8 +435,8 @@ func (*NewPooledTransactionHashesPacket66) Kind() byte   { return NewPooledTrans
 func (*GetNodeDataRequest) Name() string { return "GetNodeData" }
 func (*GetNodeDataRequest) Kind() byte   { return GetNodeDataMsg }
 
-func (*NodeDataResponse) Name() string { return "NodeData" }
-func (*NodeDataResponse) Kind() byte   { return NodeDataMsg }
+func (*NodeDataPacket) Name() string { return "NodeData" }
+func (*NodeDataPacket) Kind() byte   { return NodeDataMsg }
 
 func (*NewBlockHashesPacket) Name() string { return "NewBlockHashes" }
 func (*NewBlockHashesPacket) Kind() byte   { return NewBlockHashesMsg }
