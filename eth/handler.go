@@ -463,6 +463,11 @@ func (h *handler) Start(maxPeers int) {
 		h.wg.Add(1)
 		go h.minedBroadcastLoop()
 		h.blockFetcher.Start()
+		// Clique has no engine API and uses a custom catch-up loop instead of
+		// the downloader's beacon backfiller, so neither path that normally
+		// flips synced=true ever fires. Mark synced unconditionally so peers
+		// accept inbound transaction broadcasts and announcements.
+		h.enableSyncedFeatures()
 	}
 
 	// start sync handlers
