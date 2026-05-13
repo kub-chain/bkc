@@ -18,7 +18,6 @@ package eth
 
 import (
 	"errors"
-	"fmt"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -29,13 +28,19 @@ import (
 )
 
 const (
-	// catchUpBatchSize is the number of headers fetched per round-trip during
-	// PoSA catch-up. Matches the conservative batch size used by the downloader.
-	catchUpBatchSize = 192
+	// chainSyncTickInterval is how often the PoSA chain syncer re-evaluates
+	// peer heads. BeaconSync is idempotent against repeated targets so a
+	// fixed cadence is safe even while a sync is in flight.
+	chainSyncTickInterval = 5 * time.Second
 
-	// catchUpRequestTimeout bounds how long a single header or body request
-	// will wait for a response before the catch-up loop bails.
-	catchUpRequestTimeout = 15 * time.Second
+	// chainSyncMinGap is the minimum block lead a peer must have over our
+	// local head before we hand the gap to the downloader. Below this the
+	// legacy block-gossip fetcher handles propagation more cheaply.
+	chainSyncMinGap = 16
+
+	// chainSyncHeaderTimeout bounds how long we wait for the head header
+	// that seeds a BeaconSync target.
+	chainSyncHeaderTimeout = 5 * time.Second
 )
 
 // syncTransactions starts sending all currently pending transactions to the given peer.
@@ -53,174 +58,114 @@ func (h *handler) syncTransactions(p *eth.Peer) {
 	p.AsyncSendPooledTransactionHashes(hashes)
 }
 
-// syncWithPeer drives a forward catch-up sync against a freshly-connected peer
-// on PoSA / clique chains. It is a deliberately simple linear pull: request a
-// batch of headers, fetch their bodies, assemble blocks, insert via the chain.
+// chainSyncer drives downloader.BeaconSync on PoSA chains where there is no
+// consensus layer to push forkchoice updates. It periodically inspects the
+// peer set, picks the peer with the highest reported head, and feeds that
+// head to the downloader as a sync target.
 //
-// We avoid the post-merge `downloader.BeaconSync` skeleton path because PoSA
-// chains never have a Consensus Layer and never initialize a skeleton. clique
-// is linear (no deep reorgs, no fork-choice) so a straight forward pull is
-// both sufficient and safer.
-//
-// Runs as a fire-and-forget goroutine. Errors abort the loop and are logged;
-// peer registration is never blocked.
-func (h *handler) syncWithPeer(peer *eth.Peer) {
-	if !h.usesLegacyBlockGossip() {
-		return
-	}
-	br := peer.BlockRange()
-	if br == nil {
-		return
-	}
-	localHead := h.chain.CurrentBlock().Number.Uint64()
-	if br.LatestBlock <= localHead {
-		return
-	}
-	log.Info("PoSA catch-up starting", "peer", peer.ID(), "local", localHead, "peer-head", br.LatestBlock)
-	go h.catchUpLoop(peer)
-}
+// Live block propagation (small gaps, fresh blocks) is handled separately by
+// the BlockFetcher subscribed to NewBlock / NewBlockHashes; this loop only
+// fires when a peer is at least chainSyncMinGap blocks ahead of us, which is
+// the case after a reconnect, fresh node start, or extended downtime.
+func (h *handler) chainSyncer() {
+	defer h.wg.Done()
 
-// catchUpLoop pulls blocks forward in fixed-size batches until the local chain
-// reaches the peer's reported head or an error occurs.
-func (h *handler) catchUpLoop(peer *eth.Peer) {
+	ticker := time.NewTicker(chainSyncTickInterval)
+	defer ticker.Stop()
+
 	for {
-		local := h.chain.CurrentBlock().Number.Uint64()
-		br := peer.BlockRange()
-		if br == nil {
+		select {
+		case <-ticker.C:
+			h.tryBeaconSync()
+		case <-h.quitSync:
 			return
 		}
-		if br.LatestBlock <= local {
-			log.Info("PoSA catch-up complete", "peer", peer.ID(), "head", local)
-			return
-		}
-		count := br.LatestBlock - local
-		if count > catchUpBatchSize {
-			count = catchUpBatchSize
-		}
-		from := local + 1
-
-		headers, err := requestHeadersBatch(peer, from, count)
-		if err != nil {
-			log.Warn("PoSA catch-up: header request failed", "peer", peer.ID(), "from", from, "err", err)
-			return
-		}
-		if len(headers) == 0 {
-			log.Warn("PoSA catch-up: peer returned no headers", "peer", peer.ID(), "from", from)
-			return
-		}
-
-		blocks, err := assembleBlocks(peer, headers)
-		if err != nil {
-			log.Warn("PoSA catch-up: assemble failed", "peer", peer.ID(), "err", err)
-			return
-		}
-		if _, err := h.chain.InsertChain(blocks); err != nil {
-			log.Warn("PoSA catch-up: insert failed", "peer", peer.ID(), "err", err)
-			return
-		}
-		log.Debug("PoSA catch-up: inserted batch", "peer", peer.ID(), "count", len(blocks), "head", h.chain.CurrentBlock().Number.Uint64())
 	}
 }
 
-// requestHeadersBatch fetches a contiguous range of headers from the peer.
-// The returned slice may be shorter than count if the peer doesn't have all
-// of them; the caller's loop will pick up where it left off.
-func requestHeadersBatch(peer *eth.Peer, from, count uint64) ([]*types.Header, error) {
-	resCh := make(chan *eth.Response)
-	req, err := peer.RequestHeadersByNumber(from, int(count), 0, false, resCh)
-	if err != nil {
-		return nil, fmt.Errorf("RequestHeadersByNumber: %w", err)
+// tryBeaconSync selects the best peer and, if it is far enough ahead of the
+// local chain, fetches its head header and hands it to downloader.BeaconSync.
+//
+// "Best" is the peer with the highest LatestBlock in its BlockRange. For
+// eth/66 peers the BlockRange is synthesised in handleBlockBroadcast from
+// the TD field of incoming NewBlock messages; for eth/69+ peers it is
+// pushed directly via BlockRangeUpdateMsg.
+func (h *handler) tryBeaconSync() {
+	// Skip if a sync cycle is already in flight: BeaconSync would otherwise
+	// retarget the skeleton every tick as peer heads advance, thrashing the
+	// in-progress state download. Snap sync in particular needs a stable
+	// pivot to complete the heal phase.
+	if h.downloader.Synchronising() {
+		return
 	}
-	defer req.Close()
-
-	timer := time.NewTimer(catchUpRequestTimeout)
-	defer timer.Stop()
-	select {
-	case res := <-resCh:
-		headers := *res.Res.(*eth.BlockHeadersRequest)
-		res.Done <- nil
-		return headers, nil
-	case <-timer.C:
-		return nil, errors.New("header request timeout")
-	}
-}
-
-// assembleBlocks pairs each header with its body. Empty-body headers (no txs,
-// no uncles) are constructed directly without a body request to save a
-// round-trip; the rest are bulk-fetched via RequestBodies. Withdrawals are
-// threaded through but always nil on clique (no Shanghai support).
-func assembleBlocks(peer *eth.Peer, headers []*types.Header) ([]*types.Block, error) {
-	blocks := make([]*types.Block, len(headers))
-
-	// Collect headers that need body fetching, remembering their slot.
 	var (
-		needBody []common.Hash
-		bodySlot = make(map[common.Hash]int, len(headers))
+		best     *eth.Peer
+		bestNum  uint64
+		bestHash common.Hash
 	)
-	for i, hdr := range headers {
-		if hdr.TxHash == types.EmptyTxsHash && hdr.UncleHash == types.EmptyUncleHash {
-			blocks[i] = types.NewBlockWithHeader(hdr)
+	for _, p := range h.peers.all() {
+		r := p.BlockRange()
+		if r == nil {
 			continue
 		}
-		hash := hdr.Hash()
-		needBody = append(needBody, hash)
-		bodySlot[hash] = i
+		if r.LatestBlock > bestNum {
+			best = p.Peer
+			bestNum = r.LatestBlock
+			bestHash = r.LatestBlockHash
+		}
+	}
+	if best == nil {
+		return
+	}
+	local := h.chain.CurrentBlock().Number.Uint64()
+	if bestNum < local+chainSyncMinGap {
+		// We're effectively caught up with the network. Flip the synced flag
+		// so the node accepts inbound transaction broadcasts and announcements.
+		// (The downloader.success callback fires only at the end of a real
+		// BeaconSync cycle; nodes that boot already in sync would otherwise
+		// never reach that path.)
+		h.enableSyncedFeatures()
+		return
 	}
 
-	if len(needBody) == 0 {
-		return blocks, nil
-	}
-
-	resCh := make(chan *eth.Response)
-	req, err := peer.RequestBodies(needBody, resCh)
+	header, err := fetchHeadHeader(best, bestHash)
 	if err != nil {
-		return nil, fmt.Errorf("RequestBodies: %w", err)
+		log.Debug("Chain syncer: head header fetch failed", "peer", best.ID(), "err", err)
+		return
 	}
-	defer req.Close()
-
-	timer := time.NewTimer(catchUpRequestTimeout)
-	defer timer.Stop()
-
-	select {
-	case res := <-resCh:
-		bodies := *res.Res.(*eth.BlockBodiesResponse)
-		res.Done <- nil
-
-		if len(bodies) != len(needBody) {
-			return nil, fmt.Errorf("body count mismatch: requested %d, got %d", len(needBody), len(bodies))
-		}
-		for i, hash := range needBody {
-			slot := bodySlot[hash]
-			body, err := decodeBlockBody(bodies[i])
-			if err != nil {
-				return nil, fmt.Errorf("decode body for %x: %w", hash[:8], err)
-			}
-			blocks[slot] = types.NewBlockWithHeader(headers[slot]).WithBody(body)
-		}
-		return blocks, nil
-	case <-timer.C:
-		return nil, errors.New("body request timeout")
+	log.Info("Initiating chain sync", "peer", best.ID(), "from", local, "to", bestNum)
+	if err := h.downloader.BeaconSync(header, nil); err != nil {
+		log.Debug("Chain syncer: BeaconSync trigger failed", "err", err)
 	}
 }
 
-// decodeBlockBody materializes the lazily-decoded RawList fields of an
-// eth.BlockBody into a concrete types.Body suitable for Block.WithBody.
-func decodeBlockBody(b eth.BlockBody) (types.Body, error) {
-	txs, err := b.Transactions.Items()
+// fetchHeadHeader pulls a single header from the peer by hash, used to
+// resolve a peer-announced head into the *types.Header that BeaconSync
+// requires as its target.
+func fetchHeadHeader(peer *eth.Peer, hash common.Hash) (*types.Header, error) {
+	sink := make(chan *eth.Response, 1)
+	req, err := peer.RequestOneHeader(hash, sink)
 	if err != nil {
-		return types.Body{}, fmt.Errorf("decode txs: %w", err)
+		return nil, err
 	}
-	uncles, err := b.Uncles.Items()
-	if err != nil {
-		return types.Body{}, fmt.Errorf("decode uncles: %w", err)
-	}
-	body := types.Body{Transactions: txs, Uncles: uncles}
-	if b.Withdrawals != nil {
-		ws, err := b.Withdrawals.Items()
-		if err != nil {
-			return types.Body{}, fmt.Errorf("decode withdrawals: %w", err)
+	defer req.Close()
+
+	timer := time.NewTimer(chainSyncHeaderTimeout)
+	defer timer.Stop()
+
+	select {
+	case res := <-sink:
+		if res == nil {
+			return nil, errors.New("nil response")
 		}
-		body.Withdrawals = ws
+		headers := *res.Res.(*eth.BlockHeadersRequest)
+		if len(headers) != 1 || headers[0].Hash() != hash {
+			res.Done <- errors.New("head header mismatch")
+			return nil, errors.New("head header mismatch")
+		}
+		res.Done <- nil
+		return headers[0], nil
+	case <-timer.C:
+		return nil, errors.New("head header request timed out")
 	}
-	return body, nil
 }

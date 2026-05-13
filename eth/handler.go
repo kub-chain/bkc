@@ -321,10 +321,9 @@ func (h *handler) runEthPeer(peer *eth.Peer, handler eth.Handler) error {
 	// after this will be sent via broadcasts.
 	h.syncTransactions(peer)
 
-	// On PoSA chains, trigger a beacon-driven catch-up if the peer is far
-	// ahead of us. Incremental gossip handles the common case; this covers
-	// reconnects after long downtime.
-	h.syncWithPeer(peer)
+	// Catch-up against this peer is driven centrally by chainSyncer (started in
+	// handler.Start on PoSA chains). No per-peer trigger is needed: chainSyncer
+	// re-evaluates the peer set on every tick and picks the best head.
 
 	// Create a notification channel for pending requests if the peer goes down
 	dead := make(chan struct{})
@@ -463,11 +462,15 @@ func (h *handler) Start(maxPeers int) {
 		h.wg.Add(1)
 		go h.minedBroadcastLoop()
 		h.blockFetcher.Start()
-		// Clique has no engine API and uses a custom catch-up loop instead of
-		// the downloader's beacon backfiller, so neither path that normally
-		// flips synced=true ever fires. Mark synced unconditionally so peers
-		// accept inbound transaction broadcasts and announcements.
-		h.enableSyncedFeatures()
+
+		// chainSyncer drives downloader.BeaconSync from peer head announcements
+		// (there is no consensus layer on PoSA chains to push forkchoice updates).
+		// It handles deep-gap catch-up after restarts or downtime; live blocks
+		// flow through h.blockFetcher. The syncer also marks the node synced
+		// once it is caught up with peers, so we don't need the legacy
+		// unconditional enableSyncedFeatures() call here.
+		h.wg.Add(1)
+		go h.chainSyncer()
 	}
 
 	// start sync handlers

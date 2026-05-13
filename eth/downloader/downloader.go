@@ -427,6 +427,14 @@ func (d *Downloader) ConfigSyncMode() SyncMode {
 	return d.moder.get(false)
 }
 
+// Synchronising reports whether a sync cycle is currently in flight.
+// Callers driving the downloader externally (e.g. PoSA chainSyncer
+// without a consensus layer) use this to avoid retargeting an
+// in-progress sync on every tick.
+func (d *Downloader) Synchronising() bool {
+	return d.synchronising.Load()
+}
+
 // syncToHead starts a block synchronization based on the hash chain from
 // the specified head hash.
 func (d *Downloader) syncToHead() (err error) {
