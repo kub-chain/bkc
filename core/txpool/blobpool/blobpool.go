@@ -414,7 +414,12 @@ func (p *BlobPool) Filter(tx *types.Transaction) bool {
 }
 
 // FilterType returns whether the blob pool supports the given transaction type.
+// Blob (type-3) transactions are rejected on clique chains: there is no beacon CL
+// to propagate and store the blob sidecars, making blob txs non-functional.
 func (p *BlobPool) FilterType(kind byte) bool {
+	if kind == types.BlobTxType && p.chain.Config().Clique != nil {
+		return false
+	}
 	return kind == types.BlobTxType
 }
 

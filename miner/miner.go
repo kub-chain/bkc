@@ -279,7 +279,7 @@ func (miner *Miner) mainLoop(ctx context.Context) {
 // commitWork builds one clique block on top of the current head and hands it
 // to engine.Seal. It returns a cancel func that aborts the in-flight Seal
 // goroutine (safe to call multiple times).
-func (miner *Miner) commitWork(ctx context.Context) (cancel func()) {
+func (miner *Miner) commitWork(ctx context.Context) func() {
 	miner.coinbaseMu.RLock()
 	coinbase := miner.coinbase
 	miner.coinbaseMu.RUnlock()

@@ -191,9 +191,11 @@ func (miner *Miner) generateWork(ctx context.Context, genParam *generateParams, 
 		allLogs = append(allLogs, r.Logs...)
 	}
 
-	// Collect consensus-layer requests if Prague is enabled.
+	// Collect EL→CL requests (EIP-6110/7002/7251) if Prague is enabled.
+	// Clique chains have no beacon CL and do not deploy the request system contracts,
+	// so collection is skipped. clique.Prepare() already set RequestsHash=EmptyRequestsHash.
 	var requests [][]byte
-	if miner.chainConfig.IsPrague(work.header.Number, work.header.Time) {
+	if miner.chainConfig.IsPrague(work.header.Number, work.header.Time) && miner.chainConfig.Clique == nil {
 		requests = [][]byte{}
 		// EIP-6110 deposits
 		if err := core.ParseDepositLogs(&requests, allLogs, miner.chainConfig); err != nil {
@@ -294,8 +296,12 @@ func (miner *Miner) prepareWork(ctx context.Context, genParams *generateParams, 
 		log.Error("Failed to prepare header for sealing", "err", err)
 		return nil, err
 	}
-	// Apply EIP-4844, EIP-4788.
-	if miner.chainConfig.IsCancun(header.Number, header.Time) {
+	// Apply EIP-4844 / EIP-4788 post-Cancun fields.
+	// On clique chains there is no beacon CL: clique.Prepare() already set
+	// BlobGasUsed=0, ExcessBlobGas=0, ParentBeaconRoot=zeroHash, so we skip
+	// this block to avoid overwriting those deterministic empty values with
+	// genParams.beaconRoot (which is nil on clique, breaking verifyHeader).
+	if miner.chainConfig.IsCancun(header.Number, header.Time) && miner.chainConfig.Clique == nil {
 		var excessBlobGas uint64
 		if miner.chainConfig.IsCancun(parent.Number, parent.Time) {
 			excessBlobGas = eip4844.CalcExcessBlobGas(miner.chainConfig, parent, timestamp)
@@ -304,8 +310,9 @@ func (miner *Miner) prepareWork(ctx context.Context, genParams *generateParams, 
 		header.ExcessBlobGas = &excessBlobGas
 		header.ParentBeaconRoot = genParams.beaconRoot
 	}
-	// Apply EIP-7843.
-	if miner.chainConfig.IsAmsterdam(header.Number, header.Time) {
+	// Apply EIP-7843 (Amsterdam / slot number).
+	// Clique has no beacon slots; SlotNumber must stay nil (verifyHeader enforces this).
+	if miner.chainConfig.IsAmsterdam(header.Number, header.Time) && miner.chainConfig.Clique == nil {
 		if genParams.slotNum == nil {
 			return nil, errors.New("no slot number set post-amsterdam")
 		}
@@ -319,10 +326,14 @@ func (miner *Miner) prepareWork(ctx context.Context, genParams *generateParams, 
 		log.Error("Failed to create sealing context", "err", err)
 		return nil, err
 	}
-	if header.ParentBeaconRoot != nil {
+	// EIP-4788: call the BeaconRoots system contract. Skip on clique — the contract
+	// is not deployed and the beacon root is the zero hash (no beacon CL).
+	if header.ParentBeaconRoot != nil && miner.chainConfig.Clique == nil {
 		core.ProcessBeaconBlockRoot(*header.ParentBeaconRoot, env.evm)
 	}
-	if miner.chainConfig.IsPrague(header.Number, header.Time) {
+	// EIP-2935: store parent block hash in history storage contract. Skip on clique — the
+	// contract is not deployed and there is no beacon CL.
+	if miner.chainConfig.IsPrague(header.Number, header.Time) && miner.chainConfig.Clique == nil {
 		core.ProcessParentBlockHash(header.ParentHash, env.evm)
 	}
 	return env, nil

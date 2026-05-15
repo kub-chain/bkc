@@ -89,9 +89,14 @@ func (p *StateProcessor) Process(ctx context.Context, block *types.Block, stated
 	context = NewEVMBlockContext(header, p.chain, nil)
 	evm := vm.NewEVM(context, tracingStateDB, config, cfg)
 
-	if beaconRoot := block.BeaconRoot(); beaconRoot != nil {
+	// EIP-4788: call the BeaconRoots system contract with the parent beacon root.
+	// Skipped on clique chains: there is no beacon CL, the beacon root is the zero
+	// hash, and the BeaconRoots contract is not deployed at genesis.
+	if beaconRoot := block.BeaconRoot(); beaconRoot != nil && config.Clique == nil {
 		ProcessBeaconBlockRoot(*beaconRoot, evm)
 	}
+	// EIP-2935 / UBT: store the parent block hash in the history storage contract.
+	// Kept on clique: the contract is EL-internal and does not require a beacon CL.
 	if config.IsPrague(block.Number(), block.Time()) || config.IsUBT(block.Number(), block.Time()) {
 		ProcessParentBlockHash(block.ParentHash(), evm)
 	}
@@ -153,8 +158,11 @@ func postExecution(ctx context.Context, config *params.ChainConfig, block *types
 	_, _, spanEnd := telemetry.StartSpan(ctx, "core.postExecution")
 	defer spanEnd(&err)
 
-	// Read requests if Prague is enabled.
-	if config.IsPrague(block.Number(), block.Time()) {
+	// Collect EL→CL requests (EIP-6110 deposits, EIP-7002 exits, EIP-7251 consolidations)
+	// if Prague is enabled. Clique chains have no beacon CL to consume these requests and
+	// do not deploy the associated system contracts, so the collection is skipped.
+	// RequestsHash is enforced as EmptyRequestsHash by the clique consensus engine.
+	if config.IsPrague(block.Number(), block.Time()) && config.Clique == nil {
 		requests = [][]byte{}
 		// EIP-6110
 		if err := ParseDepositLogs(&requests, allLogs, config); err != nil {

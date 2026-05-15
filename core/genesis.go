@@ -549,7 +549,9 @@ func (g *Genesis) toBlockWithRoot(root common.Hash) *types.Block {
 		if conf.IsPrague(num, g.Timestamp) {
 			head.RequestsHash = &types.EmptyRequestsHash
 		}
-		if conf.IsAmsterdam(num, g.Timestamp) {
+		// SlotNumber tracks beacon slots; clique chains have no beacon CL so the
+		// field must stay nil (verifyHeader rejects non-nil SlotNumber on clique).
+		if conf.IsAmsterdam(num, g.Timestamp) && conf.Clique == nil {
 			head.SlotNumber = g.SlotNumber
 			if head.SlotNumber == nil {
 				head.SlotNumber = new(uint64)

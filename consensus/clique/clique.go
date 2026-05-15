@@ -386,26 +386,63 @@ func (c *Clique) verifyHeader(chain consensus.ChainHeaderReader, header *types.H
 	if header.GasLimit > params.MaxGasLimit {
 		return fmt.Errorf("invalid gasLimit: have %v, max %v", header.GasLimit, params.MaxGasLimit)
 	}
-	if chain.Config().IsShanghai(header.Number, header.Time) {
-		return errors.New("clique does not support shanghai fork")
+	// Validate post-merge header fields. Clique runs without a beacon consensus
+	// layer, so every CL-sourced field must carry its deterministic empty value
+	// once the corresponding fork is active, and be nil before it.
+	config := chain.Config()
+	if config.IsShanghai(header.Number, header.Time) {
+		if header.WithdrawalsHash == nil {
+			return errors.New("missing withdrawalsHash post-shanghai")
+		}
+		if *header.WithdrawalsHash != types.EmptyWithdrawalsHash {
+			return fmt.Errorf("invalid withdrawalsHash: have %x, expected empty %x", *header.WithdrawalsHash, types.EmptyWithdrawalsHash)
+		}
+	} else if header.WithdrawalsHash != nil {
+		return fmt.Errorf("invalid withdrawalsHash: have %x, expected nil pre-shanghai", *header.WithdrawalsHash)
 	}
-	// Verify the non-existence of withdrawalsHash.
-	if header.WithdrawalsHash != nil {
-		return fmt.Errorf("invalid withdrawalsHash: have %x, expected nil", header.WithdrawalsHash)
+	if config.IsCancun(header.Number, header.Time) {
+		if header.BlobGasUsed == nil {
+			return errors.New("missing blobGasUsed post-cancun")
+		}
+		if *header.BlobGasUsed != 0 {
+			return fmt.Errorf("invalid blobGasUsed: have %d, expected 0 on clique", *header.BlobGasUsed)
+		}
+		if header.ExcessBlobGas == nil {
+			return errors.New("missing excessBlobGas post-cancun")
+		}
+		if *header.ExcessBlobGas != 0 {
+			return fmt.Errorf("invalid excessBlobGas: have %d, expected 0 on clique", *header.ExcessBlobGas)
+		}
+		if header.ParentBeaconRoot == nil {
+			return errors.New("missing parentBeaconRoot post-cancun")
+		}
+		if *header.ParentBeaconRoot != (common.Hash{}) {
+			return fmt.Errorf("invalid parentBeaconRoot: have %#x, expected zero hash on clique", *header.ParentBeaconRoot)
+		}
+	} else {
+		if header.BlobGasUsed != nil {
+			return fmt.Errorf("invalid blobGasUsed: have %d, expected nil pre-cancun", *header.BlobGasUsed)
+		}
+		if header.ExcessBlobGas != nil {
+			return fmt.Errorf("invalid excessBlobGas: have %d, expected nil pre-cancun", *header.ExcessBlobGas)
+		}
+		if header.ParentBeaconRoot != nil {
+			return fmt.Errorf("invalid parentBeaconRoot: have %#x, expected nil pre-cancun", *header.ParentBeaconRoot)
+		}
 	}
-	if chain.Config().IsCancun(header.Number, header.Time) {
-		return errors.New("clique does not support cancun fork")
+	if config.IsPrague(header.Number, header.Time) {
+		if header.RequestsHash == nil {
+			return errors.New("missing requestsHash post-prague")
+		}
+		if *header.RequestsHash != types.EmptyRequestsHash {
+			return fmt.Errorf("invalid requestsHash: have %x, expected empty %x on clique", *header.RequestsHash, types.EmptyRequestsHash)
+		}
+	} else if header.RequestsHash != nil {
+		return fmt.Errorf("invalid requestsHash: have %x, expected nil pre-prague", *header.RequestsHash)
 	}
-	// Verify the non-existence of cancun-specific header fields
-	switch {
-	case header.ExcessBlobGas != nil:
-		return fmt.Errorf("invalid excessBlobGas: have %d, expected nil", *header.ExcessBlobGas)
-	case header.BlobGasUsed != nil:
-		return fmt.Errorf("invalid blobGasUsed: have %d, expected nil", *header.BlobGasUsed)
-	case header.ParentBeaconRoot != nil:
-		return fmt.Errorf("invalid parentBeaconRoot, have %#x, expected nil", *header.ParentBeaconRoot)
-	case header.SlotNumber != nil:
-		return fmt.Errorf("invalid slotNumber, have %#x, expected nil", *header.SlotNumber)
+	// SlotNumber tracks beacon slots and is never populated on clique.
+	if header.SlotNumber != nil {
+		return fmt.Errorf("invalid slotNumber: have %d, expected nil on clique", *header.SlotNumber)
 	}
 	// All basic checks passed, verify cascading fields
 	return c.verifyCascadingFields(chain, header, parents)
@@ -786,6 +823,25 @@ func (c *Clique) Prepare(chain consensus.ChainHeaderReader, header *types.Header
 	if header.Time < uint64(time.Now().Unix()) {
 		header.Time = uint64(time.Now().Unix())
 	}
+
+	// Populate post-merge header fields with deterministic empty values. Clique runs
+	// without a beacon CL, so these fields exist only to keep RLP/seal-hash format
+	// compatible with the post-merge header layout. verifyHeader enforces these values.
+	cfg := chain.Config()
+	if cfg.IsShanghai(header.Number, header.Time) {
+		empty := types.EmptyWithdrawalsHash
+		header.WithdrawalsHash = &empty
+	}
+	if cfg.IsCancun(header.Number, header.Time) {
+		header.BlobGasUsed = new(uint64)
+		header.ExcessBlobGas = new(uint64)
+		var zero common.Hash
+		header.ParentBeaconRoot = &zero
+	}
+	if cfg.IsPrague(header.Number, header.Time) {
+		empty := types.EmptyRequestsHash
+		header.RequestsHash = &empty
+	}
 	return nil
 }
 
@@ -917,8 +973,11 @@ func (c *Clique) Finalize(chain consensus.ChainHeaderReader, header *types.Heade
 // FinalizeAndAssemble implements consensus.Engine, ensuring no uncles are set,
 // nor block rewards given, and returns the final block.
 func (c *Clique) FinalizeAndAssemble(ctx context.Context, chain consensus.ChainHeaderReader, header *types.Header, statedb *state.StateDB, body *types.Body, receipts []*types.Receipt) (*types.Block, error) {
+	// Empty withdrawals (nil or zero-length slice) are accepted post-Shanghai so the
+	// header's WithdrawalsHash can be set to EmptyWithdrawalsHash. Non-empty lists are
+	// rejected because clique has no beacon CL to source validator withdrawals from.
 	if len(body.Withdrawals) > 0 {
-		return nil, errors.New("clique does not support withdrawals")
+		return nil, errors.New("clique does not support non-empty withdrawals")
 	}
 
 	snap, err := c.snapshot(chain, header.Number.Uint64()-1, header.ParentHash, nil)
@@ -993,7 +1052,15 @@ func (c *Clique) FinalizeAndAssemble(ctx context.Context, chain consensus.ChainH
 	header.UncleHash = types.CalcUncleHash(nil)
 
 	// Assemble and return the final block for sealing.
-	return types.NewBlock(header, &types.Body{Transactions: txs}, receipts, trie.NewStackTrie(nil)), nil
+	// Post-Shanghai: pass an empty non-nil Withdrawals slice so that types.NewBlock
+	// sets header.WithdrawalsHash = EmptyWithdrawalsHash instead of nil.
+	// Passing nil would make NewBlock overwrite the hash we set in Prepare to nil,
+	// causing verifyHeader to reject the block with "missing withdrawalsHash".
+	var withdrawals types.Withdrawals
+	if chain.Config().IsShanghai(header.Number, header.Time) {
+		withdrawals = types.Withdrawals{}
+	}
+	return types.NewBlock(header, &types.Body{Transactions: txs, Withdrawals: withdrawals}, receipts, trie.NewStackTrie(nil)), nil
 }
 
 // Authorize injects a private key into the consensus engine to mint new blocks
@@ -1362,21 +1429,25 @@ func encodeSigHeader(w io.Writer, header *types.Header) {
 	if header.BaseFee != nil {
 		enc = append(enc, header.BaseFee)
 	}
+	// Post-merge header fields are bound into the seal hash so signatures stay
+	// deterministic across the fork boundary. Each field is appended only when
+	// present, mirroring the optional-field convention used by upstream EIP-1559+.
 	if header.WithdrawalsHash != nil {
-		panic("unexpected withdrawal hash value in clique")
-	}
-	if header.ExcessBlobGas != nil {
-		panic("unexpected excess blob gas value in clique")
+		enc = append(enc, header.WithdrawalsHash)
 	}
 	if header.BlobGasUsed != nil {
-		panic("unexpected blob gas used value in clique")
+		enc = append(enc, header.BlobGasUsed)
+	}
+	if header.ExcessBlobGas != nil {
+		enc = append(enc, header.ExcessBlobGas)
 	}
 	if header.ParentBeaconRoot != nil {
-		panic("unexpected parent beacon root value in clique")
+		enc = append(enc, header.ParentBeaconRoot)
 	}
-	if header.SlotNumber != nil {
-		panic("unexpected slot number value in clique")
+	if header.RequestsHash != nil {
+		enc = append(enc, header.RequestsHash)
 	}
+	// SlotNumber stays out of the seal hash; verifyHeader rejects non-nil SlotNumber on clique.
 	if err := rlp.Encode(w, enc); err != nil {
 		panic("can't encode: " + err.Error())
 	}

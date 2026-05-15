@@ -122,3 +122,146 @@ func TestSealHash(t *testing.T) {
 		t.Errorf("have %x, want %x", have, want)
 	}
 }
+
+// baseHeader returns a London-era clique header suitable as a starting point
+// for the post-merge field tests below.
+func baseHeader() *types.Header {
+	return &types.Header{
+		Difficulty: new(big.Int),
+		Number:     new(big.Int),
+		Extra:      make([]byte, 32+65),
+		BaseFee:    new(big.Int),
+	}
+}
+
+// TestSealHashIncludesShanghaiFields verifies that WithdrawalsHash is bound
+// into the seal hash. Without this binding, a signer's signature would be
+// valid for arbitrary WithdrawalsHash values - a silent fork risk.
+func TestSealHashIncludesShanghaiFields(t *testing.T) {
+	pre := SealHash(baseHeader())
+
+	h := baseHeader()
+	wh := types.EmptyWithdrawalsHash
+	h.WithdrawalsHash = &wh
+	post := SealHash(h)
+
+	if pre == post {
+		t.Fatal("SealHash unchanged after setting WithdrawalsHash: field is not bound into seal hash")
+	}
+
+	h2 := baseHeader()
+	wh2 := types.EmptyWithdrawalsHash
+	h2.WithdrawalsHash = &wh2
+	if SealHash(h2) != post {
+		t.Error("SealHash not deterministic across equivalent inputs")
+	}
+}
+
+// TestSealHashIncludesCancunFields verifies BlobGasUsed, ExcessBlobGas, and
+// ParentBeaconRoot are all bound into the seal hash.
+func TestSealHashIncludesCancunFields(t *testing.T) {
+	wh := types.EmptyWithdrawalsHash
+	base := baseHeader()
+	base.WithdrawalsHash = &wh
+	preCancun := SealHash(base)
+
+	// BlobGasUsed
+	h1 := baseHeader()
+	h1.WithdrawalsHash = &wh
+	bgu := uint64(0)
+	h1.BlobGasUsed = &bgu
+	if SealHash(h1) == preCancun {
+		t.Error("SealHash unchanged after setting BlobGasUsed")
+	}
+
+	// ExcessBlobGas
+	h2 := baseHeader()
+	h2.WithdrawalsHash = &wh
+	ebg := uint64(0)
+	h2.ExcessBlobGas = &ebg
+	if SealHash(h2) == preCancun {
+		t.Error("SealHash unchanged after setting ExcessBlobGas")
+	}
+
+	// ParentBeaconRoot
+	h3 := baseHeader()
+	h3.WithdrawalsHash = &wh
+	var zh common.Hash
+	h3.ParentBeaconRoot = &zh
+	if SealHash(h3) == preCancun {
+		t.Error("SealHash unchanged after setting ParentBeaconRoot")
+	}
+}
+
+// TestSealHashIncludesPragueFields verifies RequestsHash is bound into the seal
+// hash. This guards against the silent-fork bug where miner populates RequestsHash
+// post-Prague but clique's seal hash doesn't include it - causing signature
+// verification to diverge from header.Hash() across the fork boundary.
+func TestSealHashIncludesPragueFields(t *testing.T) {
+	wh := types.EmptyWithdrawalsHash
+	bgu := uint64(0)
+	ebg := uint64(0)
+	var pbr common.Hash
+
+	base := baseHeader()
+	base.WithdrawalsHash = &wh
+	base.BlobGasUsed = &bgu
+	base.ExcessBlobGas = &ebg
+	base.ParentBeaconRoot = &pbr
+	prePrague := SealHash(base)
+
+	h := baseHeader()
+	h.WithdrawalsHash = &wh
+	h.BlobGasUsed = &bgu
+	h.ExcessBlobGas = &ebg
+	h.ParentBeaconRoot = &pbr
+	rh := types.EmptyRequestsHash
+	h.RequestsHash = &rh
+
+	if SealHash(h) == prePrague {
+		t.Fatal("SealHash unchanged after setting RequestsHash: silent-fork risk on Prague")
+	}
+}
+
+// TestSealHashDeterministicAtEachFork builds a header carrying the empty/zero
+// values that Prepare populates at each fork boundary and checks that SealHash
+// is stable across repeated invocations - signatures must not drift.
+func TestSealHashDeterministicAtEachFork(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(*types.Header)
+	}{
+		{"london", func(h *types.Header) {}},
+		{"shanghai", func(h *types.Header) {
+			wh := types.EmptyWithdrawalsHash
+			h.WithdrawalsHash = &wh
+		}},
+		{"cancun", func(h *types.Header) {
+			wh := types.EmptyWithdrawalsHash
+			h.WithdrawalsHash = &wh
+			h.BlobGasUsed = new(uint64)
+			h.ExcessBlobGas = new(uint64)
+			h.ParentBeaconRoot = &common.Hash{}
+		}},
+		{"prague", func(h *types.Header) {
+			wh := types.EmptyWithdrawalsHash
+			h.WithdrawalsHash = &wh
+			h.BlobGasUsed = new(uint64)
+			h.ExcessBlobGas = new(uint64)
+			h.ParentBeaconRoot = &common.Hash{}
+			rh := types.EmptyRequestsHash
+			h.RequestsHash = &rh
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			h1 := baseHeader()
+			h2 := baseHeader()
+			c.setup(h1)
+			c.setup(h2)
+			if SealHash(h1) != SealHash(h2) {
+				t.Errorf("%s: SealHash not deterministic for equivalent inputs", c.name)
+			}
+		})
+	}
+}
