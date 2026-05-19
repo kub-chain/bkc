@@ -473,6 +473,11 @@ func opDifficulty(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 }
 
 func opRandom(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
+	if evm.Context.Random == nil {
+		// PoA chains (Clique) have Difficulty > 0 so Random is never set; return zero.
+		scope.Stack.push(new(uint256.Int))
+		return nil, nil
+	}
 	v := new(uint256.Int).SetBytes(evm.Context.Random.Bytes())
 	scope.Stack.push(v)
 	return nil, nil

@@ -953,12 +953,9 @@ func (c *ChainConfig) IsTerminalPoWBlock(parentTotalDiff *big.Int, totalDiff *bi
 // PoA chain for unit testing purposes.
 func (c *ChainConfig) IsPostMerge(blockNum uint64, timestamp uint64) bool {
 	mergedAtGenesis := c.TerminalTotalDifficulty != nil && c.TerminalTotalDifficulty.Sign() == 0
-	// ShanghaiTime signals post-merge only for beacon-CL chains. Clique PoA chains
-	// use Shanghai purely as an EVM feature fork and remain pre-merge by TTD.
-	shanghaiImpliesPoS := c.Clique == nil && c.ShanghaiTime != nil && timestamp >= *c.ShanghaiTime
 	return mergedAtGenesis ||
 		c.MergeNetsplitBlock != nil && blockNum >= c.MergeNetsplitBlock.Uint64() ||
-		shanghaiImpliesPoS
+		c.ShanghaiTime != nil && timestamp >= *c.ShanghaiTime
 }
 
 // IsShanghai returns whether time is either equal to the Shanghai fork time or greater.
@@ -1571,7 +1568,7 @@ func (c *ChainConfig) Rules(num *big.Int, isMerge bool, timestamp uint64) Rules 
 	// Clique PoA chains activate post-merge EVM features (Shanghai+) by timestamp
 	// without a beacon merge — difficulty stays non-zero so isMerge is never true.
 	// Amsterdam is intentionally excluded: it requires SlotNumber which Clique omits.
-	isPostMergeEVM := isMerge || (c.Clique != nil && c.IsLondon(num))
+
 	return Rules{
 		IsHomestead:         c.IsHomestead(num),
 		IsEIP150:            c.IsEIP150(num),
@@ -1590,10 +1587,10 @@ func (c *ChainConfig) Rules(num *big.Int, isMerge bool, timestamp uint64) Rules 
 		IsEIP2929:           c.IsBerlin(num) && !isUBT,
 		IsLondon:            c.IsLondon(num),
 		IsMerge:             isMerge,
-		IsShanghai:          isPostMergeEVM && c.IsShanghai(num, timestamp),
-		IsCancun:            isPostMergeEVM && c.IsCancun(num, timestamp),
-		IsPrague:            isPostMergeEVM && c.IsPrague(num, timestamp),
-		IsOsaka:             isPostMergeEVM && c.IsOsaka(num, timestamp),
+		IsShanghai:          (isMerge || (c.Clique != nil && c.IsLondon(num))) && c.IsShanghai(num, timestamp),
+		IsCancun:            (isMerge || (c.Clique != nil && c.IsLondon(num))) && c.IsCancun(num, timestamp),
+		IsPrague:            (isMerge || (c.Clique != nil && c.IsLondon(num))) && c.IsPrague(num, timestamp),
+		IsOsaka:             (isMerge || (c.Clique != nil && c.IsLondon(num))) && c.IsOsaka(num, timestamp),
 		IsAmsterdam:         isMerge && c.IsAmsterdam(num, timestamp),
 		IsUBT:               isUBT,
 		IsEIP4762:           isUBT,

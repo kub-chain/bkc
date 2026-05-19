@@ -31,7 +31,6 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/consensus"
-	"github.com/ethereum/go-ethereum/consensus/beacon"
 	"github.com/ethereum/go-ethereum/consensus/clique"
 	"github.com/ethereum/go-ethereum/consensus/clique/contract"
 	"github.com/ethereum/go-ethereum/core"
@@ -365,18 +364,15 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 	eth.APIBackend.gpo = gasprice.NewOracle(eth.APIBackend, config.GPO, config.Miner.GasPrice)
 
 	// Wire the PoSA contract client now that eth.APIBackend is available.
-	// The engine is wrapped in beacon.Beacon; unwrap to reach the Clique engine.
 	if chainConfig.Clique != nil {
-		if b, ok := eth.engine.(*beacon.Beacon); ok {
-			if cliqueEngine, ok := b.InnerEngine().(*clique.Clique); ok {
-				ee := ethapi.NewBlockChainAPI(eth.APIBackend)
-				cc, err := contract.New(chainConfig, ee)
-				if err != nil {
-					return nil, fmt.Errorf("failed to init clique contract client: %w", err)
-				}
-				cliqueEngine.SetContractClient(cc)
-				cliqueEngine.SetEthAPI(ee)
+		if cliqueEngine, ok := eth.engine.(*clique.Clique); ok {
+			ee := ethapi.NewBlockChainAPI(eth.APIBackend)
+			cc, err := contract.New(chainConfig, ee)
+			if err != nil {
+				return nil, fmt.Errorf("failed to init clique contract client: %w", err)
 			}
+			cliqueEngine.SetContractClient(cc)
+			cliqueEngine.SetEthAPI(ee)
 		}
 	}
 

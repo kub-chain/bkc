@@ -37,10 +37,9 @@ import (
 	"github.com/ethereum/go-ethereum/accounts/keystore"
 	bparams "github.com/ethereum/go-ethereum/beacon/params"
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/consensus/beacon"
-	"github.com/ethereum/go-ethereum/consensus/clique"
 	"github.com/ethereum/go-ethereum/common/fdlimit"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/consensus/clique"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/txpool/blobpool"
@@ -2590,14 +2589,9 @@ func SetupCliqueMining(ctx *cli.Context, stack *node.Node, eth *eth.Ethereum) {
 		Fatalf("Clique mining: account %s not found in wallet: %v", etherbase.Hex(), err)
 	}
 
-	// Unwrap beacon → clique and inject the signer.
-	beaconEngine, ok := eth.Engine().(*beacon.Beacon)
+	cliqueEngine, ok := eth.Engine().(*clique.Clique)
 	if !ok {
-		Fatalf("Clique mining: consensus engine is not beacon-wrapped (got %T)", eth.Engine())
-	}
-	cliqueEngine, ok := beaconEngine.InnerEngine().(*clique.Clique)
-	if !ok {
-		Fatalf("Clique mining: inner engine is not clique (got %T)", beaconEngine.InnerEngine())
+		Fatalf("Clique mining: consensus engine is not clique (got %T)", eth.Engine())
 	}
 	cliqueEngine.Authorize(etherbase, wallet.SignData, wallet.SignTx)
 
