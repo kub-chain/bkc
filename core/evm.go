@@ -66,11 +66,7 @@ func NewEVMBlockContext(header *types.Header, chain ChainContext, author *common
 	if header.ExcessBlobGas != nil {
 		blobBaseFee = eip4844.CalcBlobFee(chain.Config(), header)
 	}
-	// Random is the post-merge PREVRANDAO source. Beacon-merged chains zero out
-	// Difficulty to signal it; Clique PoA chains keep Difficulty > 0 but never
-	// write to MixDigest, so use the zero MixDigest as PREVRANDAO once Shanghai+
-	// is active (opcode 0x44 dispatches to opRandom and would nil-deref otherwise).
-	if header.Difficulty.Sign() == 0 || chain.Config().Clique != nil {
+	if header.Difficulty.Sign() == 0 {
 		random = &header.MixDigest
 	}
 	if header.SlotNumber != nil {
