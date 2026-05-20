@@ -73,8 +73,11 @@ func (v *BlockValidator) ValidateBody(block *types.Block) error {
 
 	// Withdrawals are present after the Shanghai fork.
 	if header.WithdrawalsHash != nil {
-		// Withdrawals list must be present in body after Shanghai.
-		if block.Withdrawals() == nil {
+		// Withdrawals list must be present in body after Shanghai, except on
+		// PoA chains (Clique) which always have an empty withdrawals list:
+		// the wire encoding round-trips empty-vs-nil ambiguously, so accept
+		// nil iff the header's WithdrawalsHash matches the empty-list root.
+		if block.Withdrawals() == nil && *header.WithdrawalsHash != types.EmptyWithdrawalsHash {
 			return errors.New("missing withdrawals in block body")
 		}
 		if hash := types.DeriveSha(block.Withdrawals(), trie.NewStackTrie(nil)); hash != *header.WithdrawalsHash {
