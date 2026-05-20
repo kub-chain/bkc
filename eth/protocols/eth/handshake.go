@@ -34,9 +34,16 @@ const (
 	handshakeTimeout = 5 * time.Second
 )
 
+// chainReader is what Handshake needs from the chain. It extends the
+// forkid interface with GetTd, which we restored for clique/eth-66 chains.
+type chainReader interface {
+	forkid.Blockchain
+	GetTd(hash common.Hash, number uint64) *big.Int
+}
+
 // Handshake executes the eth protocol handshake, negotiating version number,
 // network IDs, difficulties, head and genesis blocks.
-func (p *Peer) Handshake(networkID uint64, chain forkid.Blockchain, rangeMsg BlockRangeUpdatePacket) error {
+func (p *Peer) Handshake(networkID uint64, chain chainReader, rangeMsg BlockRangeUpdatePacket) error {
 	var (
 		genesis    = chain.Genesis()
 		latest     = chain.CurrentHeader()
@@ -45,7 +52,7 @@ func (p *Peer) Handshake(networkID uint64, chain forkid.Blockchain, rangeMsg Blo
 	)
 
 	if p.version <= ETH66 {
-		return p.handshake66(networkID, genesis.Hash(), forkID, forkFilter, rangeMsg)
+		return p.handshake66(networkID, genesis.Hash(), forkID, forkFilter, rangeMsg, chain)
 	}
 
 	errc := make(chan error, 2)
@@ -74,11 +81,13 @@ func (p *Peer) Handshake(networkID uint64, chain forkid.Blockchain, rangeMsg Blo
 // synthesized from the announced head hash so downstream code that consults
 // peer.BlockRange() keeps working; the LatestBlock number will be filled in
 // once we receive a NewBlock or fetch one header for the announced head hash.
-func (p *Peer) handshake66(networkID uint64, genesis common.Hash, forkID forkid.ID, forkFilter forkid.Filter, rangeMsg BlockRangeUpdatePacket) error {
-	// TD is required by eth/66 for fork choice; clique chains don't track
-	// per-block TD on the new code, so approximate as block number — that's
-	// monotonic enough for old geth's "is this peer ahead of me" heuristic.
-	td := new(big.Int).SetUint64(rangeMsg.LatestBlock)
+func (p *Peer) handshake66(networkID uint64, genesis common.Hash, forkID forkid.ID, forkFilter forkid.Filter, rangeMsg BlockRangeUpdatePacket, chain chainReader) error {
+	// TD is required by eth/66 for fork choice. We restored on-chain TD
+	// tracking for clique chains (see core/rawdb.WriteTd) so chain.GetTd
+	// returns the real cumulative difficulty. Old pre-merge geth's
+	// chainSyncer compares peer.TD > local.TD to decide whether to start
+	// a sync, so the value must be the actual TD — no fallback.
+	td := chain.GetTd(rangeMsg.LatestBlockHash, rangeMsg.LatestBlock)
 
 	errc := make(chan error, 2)
 	go func() {

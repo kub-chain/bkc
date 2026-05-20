@@ -181,6 +181,14 @@ func (bc *BlockChain) GetBlock(hash common.Hash, number uint64) *types.Block {
 	return block
 }
 
+// GetTd retrieves a block's total difficulty from the database, returning nil
+// if it isn't stored. TD is only persisted for clique chains in this fork
+// (post-merge upstream geth dropped TD entirely); on other chains this will
+// always return nil and callers should fall back accordingly.
+func (bc *BlockChain) GetTd(hash common.Hash, number uint64) *big.Int {
+	return rawdb.ReadTd(bc.db, hash, number)
+}
+
 // GetBlockByHash retrieves a block from the database by hash, caching it if found.
 func (bc *BlockChain) GetBlockByHash(hash common.Hash) *types.Block {
 	number, ok := bc.hc.GetBlockNumber(hash)

@@ -321,6 +321,9 @@ func (b *backendMock) BlobBaseFee(ctx context.Context) *big.Int { return big.New
 
 func (b *backendMock) CurrentHeader() *types.Header     { return b.current }
 func (b *backendMock) ChainConfig() *params.ChainConfig { return b.config }
+func (b *backendMock) GetTd(ctx context.Context, hash common.Hash) *big.Int {
+	return nil
+}
 
 // Other methods needed to implement Backend interface.
 func (b *backendMock) SyncProgress(ctx context.Context) ethereum.SyncProgress {

@@ -57,6 +57,16 @@ func (b *EthAPIBackend) ChainConfig() *params.ChainConfig {
 	return b.eth.blockchain.Config()
 }
 
+// GetTd returns the persisted total difficulty for the given block, or nil
+// when the chain doesn't track TD (non-clique deployments). Restored for
+// JSON-RPC's totalDifficulty field on clique chains.
+func (b *EthAPIBackend) GetTd(ctx context.Context, hash common.Hash) *big.Int {
+	if num := b.eth.blockchain.GetHeaderByHash(hash); num != nil {
+		return b.eth.blockchain.GetTd(hash, num.Number.Uint64())
+	}
+	return nil
+}
+
 func (b *EthAPIBackend) CurrentBlock() *types.Header {
 	return b.eth.blockchain.CurrentBlock()
 }

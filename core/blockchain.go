@@ -1211,6 +1211,8 @@ func (bc *BlockChain) ResetWithGenesisBlock(genesis *types.Block) error {
 	// Prepare the genesis block and reinitialise the chain
 	batch := bc.db.NewBatch()
 	rawdb.WriteBlock(batch, genesis)
+	// Seed total difficulty at genesis (for clique/eth-66 TD tracking).
+	rawdb.WriteTd(batch, genesis.Hash(), genesis.NumberU64(), genesis.Difficulty())
 	if err := batch.Write(); err != nil {
 		log.Crit("Failed to write genesis block", "err", err)
 	}
@@ -1654,6 +1656,14 @@ func (bc *BlockChain) writeBlockWithState(block *types.Block, receipts []*types.
 	defer batch.Close()
 
 	rawdb.WriteBlock(batch, block)
+	// Compute and persist total difficulty. Restored from pre-merge geth so
+	// clique chains can advertise an accurate TD over eth/66 to old peers.
+	// Falls back gracefully on chains where the parent TD is missing (e.g.
+	// existing databases initialised before this restore).
+	if ptd := rawdb.ReadTd(bc.db, block.ParentHash(), block.NumberU64()-1); ptd != nil {
+		td := new(big.Int).Add(ptd, block.Difficulty())
+		rawdb.WriteTd(batch, block.Hash(), block.NumberU64(), td)
+	}
 	rawdb.WriteReceipts(batch, block.Hash(), block.NumberU64(), receipts)
 	rawdb.WritePreimages(batch, statedb.Preimages())
 	if err := batch.Write(); err != nil {

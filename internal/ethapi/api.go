@@ -513,6 +513,9 @@ func (api *BlockChainAPI) GetBlockByNumber(ctx context.Context, number rpc.Block
 	block, err := api.b.BlockByNumber(ctx, number)
 	if block != nil && err == nil {
 		response := RPCMarshalBlock(block, true, fullTx, api.b.ChainConfig())
+		if td := api.b.GetTd(ctx, block.Hash()); td != nil {
+			response["totalDifficulty"] = (*hexutil.Big)(td)
+		}
 		if number == rpc.PendingBlockNumber {
 			// Pending blocks need to nil out a few fields
 			for _, field := range []string{"hash", "nonce", "miner"} {
@@ -529,7 +532,11 @@ func (api *BlockChainAPI) GetBlockByNumber(ctx context.Context, number rpc.Block
 func (api *BlockChainAPI) GetBlockByHash(ctx context.Context, hash common.Hash, fullTx bool) (map[string]interface{}, error) {
 	block, err := api.b.BlockByHash(ctx, hash)
 	if block != nil {
-		return RPCMarshalBlock(block, true, fullTx, api.b.ChainConfig()), nil
+		response := RPCMarshalBlock(block, true, fullTx, api.b.ChainConfig())
+		if td := api.b.GetTd(ctx, block.Hash()); td != nil {
+			response["totalDifficulty"] = (*hexutil.Big)(td)
+		}
+		return response, nil
 	}
 	return nil, err
 }
