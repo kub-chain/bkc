@@ -952,9 +952,7 @@ func (c *Clique) Finalize(chain consensus.ChainHeaderReader, header *types.Heade
 	}
 
 	if isSpanCommitmentBlock(chain.Config(), header.Number) {
-		// Use header.Coinbase as the sender so that both the mining path (c.val == header.Coinbase)
-		// and the verification path (c.val == zero address) produce the correct system-tx sender.
-		if err := c.commitSpan(header.Coinbase, statedb, header, cx, &txs, &sysReceipts, &systemTxs, gasPtr, false); err != nil {
+		if err := c.commitSpan(c.val, statedb, header, cx, &txs, &sysReceipts, &systemTxs, gasPtr, false); err != nil {
 			log.Error("Finalize: commitSpan failed", "err", err)
 			return
 		}

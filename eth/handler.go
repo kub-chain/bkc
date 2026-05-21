@@ -207,7 +207,7 @@ func newHandler(config *handlerConfig) (*handler, error) {
 	// On PoSA chains, set up the legacy block-gossip fetcher so peers can sync
 	// without an engine API. The callbacks below close over h, but BroadcastBlock
 	// is gated on usesLegacyBlockGossip so it's safe to wire unconditionally.
-	if h.chain.Config().Clique != nil {
+	if h.usesLegacyBlockGossip() {
 		getBlockByHash := func(hash common.Hash) *types.Block {
 			return h.chain.GetBlockByHash(hash)
 		}
