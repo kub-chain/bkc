@@ -56,3 +56,19 @@ func (api *MinerAPI) SetGasLimit(gasLimit hexutil.Uint64) bool {
 	api.e.Miner().SetGasCeil(uint64(gasLimit))
 	return true
 }
+
+// Start starts the miner (begins autonomous block production for Clique chains).
+func (api *MinerAPI) Start() error {
+	return api.e.StartMining()
+}
+
+// Stop stops the miner (halts autonomous block production for Clique chains).
+func (api *MinerAPI) Stop() {
+	api.e.StopMining()
+}
+
+// Mining returns whether the node is currently producing blocks.
+func (api *MinerAPI) Mining() bool {
+	return api.e.IsMining()
+}
+

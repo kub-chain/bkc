@@ -439,6 +439,10 @@ func (s *Ethereum) ResetWithGenesisBlock(gb *types.Block) {
 
 func (s *Ethereum) Miner() *miner.Miner { return s.miner }
 
+func (s *Ethereum) StartMining() error { return s.miner.Start() }
+func (s *Ethereum) StopMining()        { s.miner.Stop() } //nolint:errcheck
+func (s *Ethereum) IsMining() bool     { return s.miner.Mining() }
+
 func (s *Ethereum) AccountManager() *accounts.Manager  { return s.accountManager }
 func (s *Ethereum) BlockChain() *core.BlockChain       { return s.blockchain }
 func (s *Ethereum) TxPool() *txpool.TxPool             { return s.txPool }

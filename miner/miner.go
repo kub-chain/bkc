@@ -178,6 +178,9 @@ func (miner *Miner) Start() error {
 	return nil
 }
 
+// Mining reports whether the sealing loop is currently active.
+func (miner *Miner) Mining() bool { return miner.mining.Load() }
+
 // Stop halts the clique sealing loop and waits for it to finish.
 func (miner *Miner) Stop() error {
 	if !miner.mining.CompareAndSwap(true, false) {
