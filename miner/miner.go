@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"math/big"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -32,6 +31,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/txpool"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/event"
 	"github.com/ethereum/go-ethereum/params"
 )
 
@@ -47,10 +47,12 @@ type Config struct {
 	Etherbase           common.Address `toml:"-"`          // Deprecated
 	PendingFeeRecipient common.Address `toml:"-"`          // Address for pending block rewards.
 	ExtraData           hexutil.Bytes  `toml:",omitempty"` // Block extra data set by the miner
+	GasFloor            uint64         // Target gas floor for mined blocks.
 	GasCeil             uint64         // Target gas ceiling for mined blocks.
 	GasPrice            *big.Int       // Minimum gas price for mining a transaction
 	Recommit            time.Duration  // The time interval for miner to re-create mining work.
 	MaxBlobsPerBlock    int            // Maximum number of blobs per block (0 for unset uses protocol default)
+	NewPayloadTimeout   time.Duration  // The maximum time allowance for creating a new payload
 }
 
 // DefaultConfig contains default settings for miner.
@@ -62,34 +64,29 @@ var DefaultConfig = Config{
 	// consensus-layer usually will wait a half slot of time(6s)
 	// for payload generation. It should be enough for Geth to
 	// run 3 rounds.
-	Recommit: 2 * time.Second,
+	Recommit:          2 * time.Second,
+	NewPayloadTimeout: 2 * time.Second,
 }
 
 // Miner is the main object which takes care of submitting new work to consensus
 // engine and gathering the sealing result.
 type Miner struct {
-	confMu      sync.RWMutex // The lock used to protect the config fields: GasCeil, GasTip and Extradata
-	config      *Config
+	confMu    sync.RWMutex // protects config fields: GasCeil, GasPrice, ExtraData, Recommit, prio
+	config    *Config
 	chainConfig *params.ChainConfig
-	engine      consensus.Engine
-	txpool      *txpool.TxPool
-	prio        []common.Address // A list of senders to prioritize
-	chain       *core.BlockChain
-	pending     *pending
-	pendingMu   sync.Mutex // Lock protects the pending block
+	engine    consensus.Engine
+	txpool    *txpool.TxPool
+	prio      []common.Address
+	chain     *core.BlockChain
+	pending   *pending
+	pendingMu sync.Mutex
 
-	// Clique sealing fields
-	coinbase   common.Address
-	coinbaseMu sync.RWMutex
-	mining     atomic.Bool
-	stopFn     context.CancelFunc
-	exitCh     chan struct{}
-	resultCh   chan *types.Block
+	worker *worker
 }
 
 // New creates a new miner with provided config.
 func New(eth Backend, config Config, engine consensus.Engine) *Miner {
-	return &Miner{
+	m := &Miner{
 		config:      &config,
 		chainConfig: eth.BlockChain().Config(),
 		engine:      engine,
@@ -97,6 +94,8 @@ func New(eth Backend, config Config, engine consensus.Engine) *Miner {
 		chain:       eth.BlockChain(),
 		pending:     &pending{},
 	}
+	m.worker = newWorker(m)
+	return m
 }
 
 // Pending returns the currently pending block and associated receipts, logs
@@ -108,6 +107,21 @@ func (miner *Miner) Pending() (*types.Block, types.Receipts, *state.StateDB) {
 		return nil, nil, nil
 	}
 	return pending.block, pending.receipts, pending.stateDB.Copy()
+}
+
+// PendingBlock returns the currently pending block. The returned block can be
+// nil in case the pending block is not initialized.
+//
+// Note, to access both the pending block and the pending state simultaneously,
+// please use Pending(), as the pending state can change between multiple method calls.
+func (miner *Miner) PendingBlock() *types.Block {
+	return miner.worker.pendingBlock()
+}
+
+// PendingBlockAndReceipts returns the currently pending block and corresponding receipts.
+// The returned values can be nil in case the pending block is not initialized.
+func (miner *Miner) PendingBlockAndReceipts() (*types.Block, types.Receipts) {
+	return miner.worker.pendingBlockAndReceipts()
 }
 
 // SetExtra sets the content used to initialize the block extra field.
@@ -144,55 +158,50 @@ func (miner *Miner) SetGasTip(tip *big.Int) error {
 	return nil
 }
 
-// BuildPayload builds the payload according to the provided parameters.
-func (miner *Miner) BuildPayload(ctx context.Context, args *BuildPayloadArgs, witness bool) (*Payload, error) {
-	return miner.buildPayload(ctx, args, witness)
+// SetRecommitInterval sets the interval for sealing work resubmitting.
+func (miner *Miner) SetRecommitInterval(interval time.Duration) {
+	miner.worker.setRecommitInterval(interval)
 }
 
 // SetCoinbase sets the address that will be used as the fee recipient when
 // building clique-sealed blocks.
 func (miner *Miner) SetCoinbase(addr common.Address) {
-	miner.coinbaseMu.Lock()
-	miner.coinbase = addr
-	miner.coinbaseMu.Unlock()
+	miner.worker.setCoinbase(addr)
+}
+
+// SetEtherbase is an alias for SetCoinbase.
+func (miner *Miner) SetEtherbase(addr common.Address) {
+	miner.SetCoinbase(addr)
+}
+
+// Hashrate returns the current mining hashrate. Always 0 for Clique PoA.
+func (miner *Miner) Hashrate() uint64 { return 0 }
+
+// SubscribePendingLogs starts delivering logs from pending transactions
+// to the given channel.
+func (miner *Miner) SubscribePendingLogs(ch chan<- []*types.Log) event.Subscription {
+	return miner.worker.pendingLogsFeed.Subscribe(ch)
+}
+
+// BuildPayload builds the payload according to the provided parameters.
+func (miner *Miner) BuildPayload(ctx context.Context, args *BuildPayloadArgs, witness bool) (*Payload, error) {
+	return miner.buildPayload(ctx, args, witness)
 }
 
 // Start begins the clique sealing loop. It is idempotent: calling Start when
-// already mining returns nil without side effects. Returning error allows
-// *Miner to satisfy node.Lifecycle so it can be registered directly with
-// stack.RegisterLifecycle.
+// already mining returns nil without side effects.
 func (miner *Miner) Start() error {
-	// CompareAndSwap(false→true) atomically sets mining=true only if it was
-	// false. If another goroutine already set it to true, the swap fails and
-	// we return immediately — making Start safe to call multiple times.
-	if !miner.mining.CompareAndSwap(false, true) {
-		return nil
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	miner.stopFn = cancel
-	miner.exitCh = make(chan struct{})
-	miner.resultCh = make(chan *types.Block, 1)
-
-	go miner.resultLoop(ctx)
-	go miner.mainLoop(ctx)
-	return nil
+	return miner.worker.start()
 }
 
 // Mining reports whether the sealing loop is currently active.
-func (miner *Miner) Mining() bool { return miner.mining.Load() }
+func (miner *Miner) Mining() bool {
+	return miner.worker.isRunning()
+}
 
 // Stop halts the clique sealing loop and waits for it to finish.
 func (miner *Miner) Stop() error {
-	if !miner.mining.CompareAndSwap(true, false) {
-		return nil
-	}
-	if miner.stopFn != nil {
-		miner.stopFn()
-	}
-	if miner.exitCh != nil {
-		<-miner.exitCh
-	}
-	return nil
+	return miner.worker.stop()
 }
 
 // getPending retrieves the pending block based on the current head block.
@@ -229,4 +238,3 @@ func (miner *Miner) getPending() *newPayloadResult {
 	miner.pending.update(header.Hash(), ret)
 	return ret
 }
-

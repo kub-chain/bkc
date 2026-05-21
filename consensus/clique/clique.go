@@ -691,7 +691,9 @@ func (c *Clique) verifySealPoS(snap *Snapshot, header *types.Header, parents []*
 // Prepare implements consensus.Engine, preparing all the consensus fields of the
 // header for running the transactions on top.
 func (c *Clique) Prepare(chain consensus.ChainHeaderReader, header *types.Header) error {
-	c.contractClient.SetBKCValidatorAddress(c.getValidatorContract(header))
+	if c.contractClient != nil {
+		c.contractClient.SetBKCValidatorAddress(c.getValidatorContract(header))
+	}
 	// Pre-Erawan: zero the Coinbase so a vote can be placed there.
 	// Post-Erawan: leave Coinbase as-is (it carries the fee recipient); votes go into MixDigest.
 	// Post-Chaophraya: Coinbase is the validator/signer address.
