@@ -68,20 +68,28 @@ var DefaultConfig = Config{
 	NewPayloadTimeout: 2 * time.Second,
 }
 
-// Miner is the main object which takes care of submitting new work to consensus
-// engine and gathering the sealing result.
+// Miner creates blocks and submits them to the consensus engine for sealing.
+// It follows the go-ethereum-13 lifecycle pattern: a persistent update()
+// goroutine serialises Start/Stop signals, while the worker owns four
+// long-lived goroutines (mainLoop, newWorkLoop, taskLoop, resultLoop).
 type Miner struct {
-	confMu    sync.RWMutex // protects config fields: GasCeil, GasPrice, ExtraData, Recommit, prio
-	config    *Config
+	confMu      sync.RWMutex // protects config fields: GasCeil, GasPrice, ExtraData, Recommit, prio
+	config      *Config
 	chainConfig *params.ChainConfig
-	engine    consensus.Engine
-	txpool    *txpool.TxPool
-	prio      []common.Address
-	chain     *core.BlockChain
-	pending   *pending
-	pendingMu sync.Mutex
+	engine      consensus.Engine
+	txpool      *txpool.TxPool
+	prio        []common.Address
+	chain       *core.BlockChain
+	pending     *pending
+	pendingMu   sync.Mutex
 
 	worker *worker
+
+	// Lifecycle channels
+	exitCh  chan struct{}
+	startCh chan struct{}
+	stopCh  chan struct{}
+	wg      sync.WaitGroup
 }
 
 // New creates a new miner with provided config.
@@ -93,9 +101,31 @@ func New(eth Backend, config Config, engine consensus.Engine) *Miner {
 		txpool:      eth.TxPool(),
 		chain:       eth.BlockChain(),
 		pending:     &pending{},
+		startCh:     make(chan struct{}, 1),
+		stopCh:      make(chan struct{}, 1),
+		exitCh:      make(chan struct{}),
 	}
 	m.worker = newWorker(m)
+	m.wg.Add(1)
+	go m.update()
 	return m
+}
+
+// update is a one-shot goroutine that serialises Start/Stop/Close signals
+// and forwards them to the worker.
+func (miner *Miner) update() {
+	defer miner.wg.Done()
+	for {
+		select {
+		case <-miner.startCh:
+			miner.worker.start()
+		case <-miner.stopCh:
+			miner.worker.stop()
+		case <-miner.exitCh:
+			miner.worker.close()
+			return
+		}
+	}
 }
 
 // Pending returns the currently pending block and associated receipts, logs
@@ -188,10 +218,11 @@ func (miner *Miner) BuildPayload(ctx context.Context, args *BuildPayloadArgs, wi
 	return miner.buildPayload(ctx, args, witness)
 }
 
-// Start begins the clique sealing loop. It is idempotent: calling Start when
-// already mining returns nil without side effects.
+// Start signals the miner to begin sealing. Non-blocking; the actual goroutines
+// are driven by the internal worker which was started in New().
 func (miner *Miner) Start() error {
-	return miner.worker.start()
+	miner.startCh <- struct{}{}
+	return nil
 }
 
 // Mining reports whether the sealing loop is currently active.
@@ -199,9 +230,16 @@ func (miner *Miner) Mining() bool {
 	return miner.worker.isRunning()
 }
 
-// Stop halts the clique sealing loop and waits for it to finish.
+// Stop halts autonomous block production.
 func (miner *Miner) Stop() error {
-	return miner.worker.stop()
+	miner.stopCh <- struct{}{}
+	return nil
+}
+
+// Close terminates all background goroutines.
+func (miner *Miner) Close() {
+	close(miner.exitCh)
+	miner.wg.Wait()
 }
 
 // getPending retrieves the pending block based on the current head block.

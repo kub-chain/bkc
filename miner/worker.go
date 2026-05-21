@@ -42,6 +42,39 @@ import (
 	"github.com/holiman/uint256"
 )
 
+const (
+	// resultQueueSize is the size of channel listening to sealing result.
+	resultQueueSize = 10
+
+	// txChanSize is the size of channel listening to NewTxsEvent.
+	txChanSize = 4096
+
+	// chainHeadChanSize is the size of channel listening to ChainHeadEvent.
+	chainHeadChanSize = 10
+
+	// resubmitAdjustChanSize is the size of resubmitting interval adjustment channel.
+	resubmitAdjustChanSize = 10
+
+	// minRecommitInterval is the minimal time interval to recreate the sealing block with
+	// any newly arrived transactions.
+	minRecommitInterval = 1 * time.Second
+
+	// maxRecommitInterval is the maximum time interval to recreate the sealing block with
+	// any newly arrived transactions.
+	maxRecommitInterval = 15 * time.Second
+
+	// intervalAdjustRatio is the impact a single interval adjustment has on sealing work
+	// resubmitting interval.
+	intervalAdjustRatio = 0.1
+
+	// intervalAdjustBias is applied during the new resubmit interval calculation in favor of
+	// increasing upper limit or decreasing lower limit so that the limit can be reachable.
+	intervalAdjustBias = 200 * 1000.0 * 1000.0
+
+	// staleThreshold is the maximum depth of the acceptable stale block.
+	staleThreshold = 7
+)
+
 var (
 	errBlockInterruptedByNewHead  = errors.New("new head arrived while building block")
 	errBlockInterruptedByRecommit = errors.New("recommit interrupt while building block")
@@ -68,13 +101,14 @@ type intervalAdjust struct {
 	inc   bool
 }
 
-// worker is the clique sealing sub-system. It owns mutable sealing state
-// (coinbase, pending snapshot) and runs the block-production goroutines
-// (mainLoop + resultLoop).
+// worker is the main object which takes care of submitting new work to consensus
+// engine and gathering the sealing result. It owns four long-lived goroutines
+// (mainLoop, newWorkLoop, taskLoop, resultLoop) that run for the full lifetime of
+// the worker (from newWorker to close).
 type worker struct {
-	miner *Miner // back-reference to owner for generateWork, chain, engine access
+	miner *Miner // back-reference; used to call generateWork, access chain/engine
 
-	// Coinbase used for sealing new blocks.
+	// Coinbase for sealing new blocks.
 	coinbase   common.Address
 	coinbaseMu sync.RWMutex
 
@@ -87,29 +121,64 @@ type worker struct {
 	// Feed for logs emitted by transactions in the pending block.
 	pendingLogsFeed event.Feed
 
-	// Buffered channel for SetRecommitInterval; mainLoop drains it.
-	resubmitIntervalCh chan time.Duration
+	// Subscriptions (registered in newWorker, torn down in mainLoop).
+	txsCh        chan core.NewTxsEvent
+	txsSub       event.Subscription
+	chainHeadCh  chan core.ChainHeadEvent
+	chainHeadSub event.Subscription
 
-	// Sealed block output channel; created fresh in start().
-	resultCh chan *types.Block
+	// Internal goroutine pipeline channels.
+	newWorkCh          chan *newWorkReq         // newWorkLoop → mainLoop
+	taskCh             chan *task               // mainLoop → taskLoop
+	resultCh           chan *types.Block        // taskLoop (engine.Seal) → resultLoop
+	startCh            chan struct{}             // worker.start() → newWorkLoop
+	exitCh             chan struct{}             // closed by close() to terminate all goroutines
+	resubmitIntervalCh chan time.Duration        // SetRecommitInterval → newWorkLoop
+	resubmitAdjustCh   chan *intervalAdjust     // internal feedback → newWorkLoop
 
-	// Running state.
-	running atomicBool
+	// Pending seal tasks: sealhash → task (used by resultLoop to get elapsed time).
+	pendingTasksMu sync.RWMutex
+	pendingTasks   map[common.Hash]*task
 
-	// Lifecycle; set in start(), consumed in stop().
-	stopFn context.CancelFunc
-	exitCh chan struct{}
+	// Atomic counters.
+	running atomic.Bool  // true while Start has been called and Stop has not
+	newTxs  atomic.Int32 // new-arrival tx count since last sealing work submit
+
+	// WaitGroup for the four goroutines; used by close().
+	wg sync.WaitGroup
 }
 
-// atomicBool wraps sync/atomic Bool for clarity.
-type atomicBool = atomic.Bool
-
-// newWorker creates the worker that is owned by miner.
+// newWorker creates a worker, subscribes to chain events, and launches the four
+// sealing goroutines. The goroutines run until close() is called.
 func newWorker(miner *Miner) *worker {
-	return &worker{
+	w := &worker{
 		miner:              miner,
-		resubmitIntervalCh: make(chan time.Duration, 1),
+		txsCh:              make(chan core.NewTxsEvent, txChanSize),
+		chainHeadCh:        make(chan core.ChainHeadEvent, chainHeadChanSize),
+		newWorkCh:          make(chan *newWorkReq),
+		taskCh:             make(chan *task),
+		resultCh:           make(chan *types.Block, resultQueueSize),
+		startCh:            make(chan struct{}, 1),
+		exitCh:             make(chan struct{}),
+		resubmitIntervalCh: make(chan time.Duration),
+		resubmitAdjustCh:   make(chan *intervalAdjust, resubmitAdjustChanSize),
+		pendingTasks:       make(map[common.Hash]*task),
 	}
+	w.txsSub = miner.txpool.SubscribeTransactions(w.txsCh, true)
+	w.chainHeadSub = miner.chain.SubscribeChainHeadEvent(w.chainHeadCh)
+
+	recommit := miner.config.Recommit
+	if recommit < minRecommitInterval {
+		log.Warn("Sanitizing miner recommit interval", "provided", recommit, "updated", minRecommitInterval)
+		recommit = minRecommitInterval
+	}
+
+	w.wg.Add(4)
+	go w.mainLoop()
+	go w.newWorkLoop(recommit)
+	go w.resultLoop()
+	go w.taskLoop()
+	return w
 }
 
 // setCoinbase updates the coinbase address used when sealing new blocks.
@@ -119,49 +188,41 @@ func (w *worker) setCoinbase(addr common.Address) {
 	w.coinbaseMu.Unlock()
 }
 
-// setRecommitInterval sends a new interval to mainLoop. Non-blocking: if
-// mainLoop is not running the update is silently dropped.
+// setRecommitInterval sends a new recommit interval to newWorkLoop.
+// Blocks until newWorkLoop receives it or the worker is closed.
 func (w *worker) setRecommitInterval(interval time.Duration) {
 	select {
 	case w.resubmitIntervalCh <- interval:
-	default:
+	case <-w.exitCh:
 	}
 }
 
-// start begins the clique sealing goroutines. Idempotent.
-func (w *worker) start() error {
-	if !w.running.CompareAndSwap(false, true) {
-		return nil
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	w.stopFn = cancel
-	w.exitCh = make(chan struct{})
-	w.resultCh = make(chan *types.Block, 1)
-
-	go w.resultLoop(ctx)
-	go w.mainLoop(ctx)
-	return nil
+// start sets the running flag and triggers initial sealing work.
+func (w *worker) start() {
+	w.running.Store(true)
+	w.startCh <- struct{}{}
 }
 
-// stop halts the sealing goroutines and waits for them to exit.
-func (w *worker) stop() error {
-	if !w.running.CompareAndSwap(true, false) {
-		return nil
-	}
-	if w.stopFn != nil {
-		w.stopFn()
-	}
-	if w.exitCh != nil {
-		<-w.exitCh
-	}
-	return nil
+
+// stop clears the running flag. Goroutines continue to run but will not
+// produce new sealed blocks.
+func (w *worker) stop() {
+	w.running.Store(false)
 }
 
-// isRunning reports whether the sealing loop is active.
+// isRunning reports whether the worker is actively producing blocks.
 func (w *worker) isRunning() bool { return w.running.Load() }
 
-// updateSnapshot saves a snapshot of the pre-seal block so callers of
-// PendingBlock / PendingBlockAndReceipts see the latest work-in-progress.
+// close terminates all four goroutines and waits for them to exit.
+// Must be called exactly once.
+func (w *worker) close() {
+	w.running.Store(false)
+	close(w.exitCh)
+	w.wg.Wait()
+}
+
+// updateSnapshot saves a snapshot of the latest pre-seal work so that
+// PendingBlock / PendingBlockAndReceipts always return the freshest state.
 func (w *worker) updateSnapshot(r *newPayloadResult) {
 	w.snapshotMu.Lock()
 	defer w.snapshotMu.Unlock()
@@ -186,101 +247,256 @@ func (w *worker) pendingBlockAndReceipts() (*types.Block, types.Receipts) {
 	return w.snapshotBlock, w.snapshotReceipts
 }
 
-// mainLoop is the clique sealing goroutine. It subscribes to chain head events
-// and triggers a new buildAndSeal on each new head. It also runs the recommit
-// timer so new transactions get picked up periodically. It exits when ctx is
-// cancelled.
-func (w *worker) mainLoop(ctx context.Context) {
-	defer close(w.exitCh)
-
-	chainHeadCh := make(chan core.ChainHeadEvent, 2)
-	sub := w.miner.chain.SubscribeChainHeadEvent(chainHeadCh)
-	defer sub.Unsubscribe()
-
-	// Track how to cancel the currently-pending Seal goroutine.
-	var cancelSeal func()
-	stopPending := func() {
-		if cancelSeal != nil {
-			cancelSeal()
-			cancelSeal = nil
+// recalcRecommit recalculates the resubmitting interval upon feedback.
+func recalcRecommit(minRecommit, prev time.Duration, target float64, inc bool) time.Duration {
+	var (
+		prevF = float64(prev.Nanoseconds())
+		next  float64
+	)
+	if inc {
+		next = prevF*(1-intervalAdjustRatio) + intervalAdjustRatio*(target+intervalAdjustBias)
+		max := float64(maxRecommitInterval.Nanoseconds())
+		if next > max {
+			next = max
+		}
+	} else {
+		next = prevF*(1-intervalAdjustRatio) + intervalAdjustRatio*(target-intervalAdjustBias)
+		min := float64(minRecommit.Nanoseconds())
+		if next < min {
+			next = min
 		}
 	}
+	return time.Duration(int64(next))
+}
 
-	w.miner.confMu.RLock()
-	recommit := w.miner.config.Recommit
-	w.miner.confMu.RUnlock()
+// ---------------------------------------------------------------------------
+// The four long-lived goroutines
+// ---------------------------------------------------------------------------
 
-	timer := time.NewTimer(recommit)
+// newWorkLoop is a standalone goroutine that submits new sealing work upon
+// received events (chain head, recommit timer, explicit start signal).
+func (w *worker) newWorkLoop(recommit time.Duration) {
+	defer w.wg.Done()
+	var (
+		interrupt   *atomic.Int32
+		minRecommit = recommit
+		timestamp   int64
+	)
+
+	timer := time.NewTimer(0)
 	defer timer.Stop()
+	<-timer.C // discard the initial tick
 
-	// Kick off the first sealing attempt right away.
-	cancelSeal = w.buildAndSeal(ctx)
+	// commit aborts any in-flight transaction execution with the given signal
+	// and submits a fresh work request.
+	commit := func(s int32) {
+		if interrupt != nil {
+			interrupt.Store(s)
+		}
+		interrupt = new(atomic.Int32)
+		select {
+		case w.newWorkCh <- &newWorkReq{interrupt: interrupt, timestamp: timestamp}:
+		case <-w.exitCh:
+			return
+		}
+		timer.Reset(recommit)
+		w.newTxs.Store(0)
+	}
+	// clearPending removes stale pending tasks.
+	clearPending := func(number uint64) {
+		w.pendingTasksMu.Lock()
+		for h, t := range w.pendingTasks {
+			if t.block.NumberU64()+staleThreshold <= number {
+				delete(w.pendingTasks, h)
+			}
+		}
+		w.pendingTasksMu.Unlock()
+	}
 
 	for {
 		select {
-		case <-ctx.Done():
-			stopPending()
-			return
+		case <-w.startCh:
+			clearPending(w.miner.chain.CurrentBlock().Number.Uint64())
+			timestamp = time.Now().Unix()
+			commit(commitInterruptNewHead)
 
-		case <-sub.Err():
-			stopPending()
-			return
-
-		case <-chainHeadCh:
-			// New head arrived (could be our own sealed block or an external one).
-			// Cancel any in-flight Seal for the old head and start fresh.
-			stopPending()
-			timer.Reset(recommit)
-			cancelSeal = w.buildAndSeal(ctx)
+		case head := <-w.chainHeadCh:
+			clearPending(head.Header.Number.Uint64())
+			timestamp = time.Now().Unix()
+			commit(commitInterruptNewHead)
 
 		case <-timer.C:
-			// Recommit: rebuild to include newly arrived transactions.
-			if w.running.Load() {
-				stopPending()
-				cancelSeal = w.buildAndSeal(ctx)
+			// Recommit: only if running and there are new transactions.
+			// For 0-period Clique (dev mode) skip — it never idles.
+			if w.isRunning() && (w.miner.chainConfig.Clique == nil || w.miner.chainConfig.Clique.Period > 0) {
+				if w.newTxs.Load() == 0 {
+					timer.Reset(recommit)
+					continue
+				}
+				commit(commitInterruptResubmit)
 			}
-			// Refresh recommit in case it was updated via SetRecommitInterval.
-			w.miner.confMu.RLock()
-			recommit = w.miner.config.Recommit
-			w.miner.confMu.RUnlock()
-			timer.Reset(recommit)
 
 		case interval := <-w.resubmitIntervalCh:
-			// Explicit interval update from SetRecommitInterval.
-			if interval < time.Second {
-				interval = time.Second
+			if interval < minRecommitInterval {
+				log.Warn("Sanitizing miner recommit interval", "provided", interval, "updated", minRecommitInterval)
+				interval = minRecommitInterval
 			}
-			w.miner.confMu.Lock()
-			w.miner.config.Recommit = interval
-			w.miner.confMu.Unlock()
-			recommit = interval
-			timer.Reset(recommit)
+			log.Info("Miner recommit interval update", "from", minRecommit, "to", interval)
+			minRecommit, recommit = interval, interval
+
+		case adjust := <-w.resubmitAdjustCh:
+			if adjust.inc {
+				before := recommit
+				target := float64(recommit.Nanoseconds()) / adjust.ratio
+				recommit = recalcRecommit(minRecommit, recommit, target, true)
+				log.Trace("Increase miner recommit interval", "from", before, "to", recommit)
+			} else {
+				before := recommit
+				recommit = recalcRecommit(minRecommit, recommit, float64(minRecommit.Nanoseconds()), false)
+				log.Trace("Decrease miner recommit interval", "from", before, "to", recommit)
+			}
+
+		case <-w.exitCh:
+			return
 		}
 	}
 }
 
-// buildAndSeal builds one clique block on top of the current head and hands it
-// to engine.Seal. It updates the pending snapshot before sealing so
-// PendingBlock returns the freshest possible block. Returns a cancel func that
-// aborts the in-flight Seal goroutine (safe to call multiple times).
-func (w *worker) buildAndSeal(ctx context.Context) func() {
-	w.coinbaseMu.RLock()
-	coinbase := w.coinbase
-	w.coinbaseMu.RUnlock()
+// mainLoop is responsible for generating and submitting sealing work based on
+// the events received from newWorkLoop.
+func (w *worker) mainLoop() {
+	defer w.wg.Done()
+	defer w.txsSub.Unsubscribe()
+	defer w.chainHeadSub.Unsubscribe()
 
-	if coinbase == (common.Address{}) {
-		log.Warn("Clique mining: coinbase not set, skipping")
-		return func() {}
+	for {
+		select {
+		case req := <-w.newWorkCh:
+			w.commitWork(req.interrupt, req.timestamp)
+
+		case ev := <-w.txsCh:
+			// Count new transactions so the recommit timer knows whether to
+			// resubmit. (When not running we could incrementally apply txs to
+			// the pending snapshot, but that is a future optimisation.)
+			w.newTxs.Add(int32(len(ev.Txs)))
+
+		case <-w.exitCh:
+			return
+		case <-w.txsSub.Err():
+			return
+		case <-w.chainHeadSub.Err():
+			return
+		}
+	}
+}
+
+// taskLoop is a standalone goroutine that fetches sealing tasks from mainLoop
+// and submits them to the consensus engine.
+func (w *worker) taskLoop() {
+	defer w.wg.Done()
+	var (
+		stopCh chan struct{}
+		prev   common.Hash
+	)
+	// interrupt aborts the in-flight sealing task.
+	interrupt := func() {
+		if stopCh != nil {
+			close(stopCh)
+			stopCh = nil
+		}
+	}
+	for {
+		select {
+		case t := <-w.taskCh:
+			sealHash := w.miner.engine.SealHash(t.block.Header())
+			// Reject duplicate sealing work due to resubmitting.
+			if sealHash == prev {
+				continue
+			}
+			interrupt()
+			stopCh, prev = make(chan struct{}), sealHash
+
+			w.pendingTasksMu.Lock()
+			w.pendingTasks[sealHash] = t
+			w.pendingTasksMu.Unlock()
+
+			if err := w.miner.engine.Seal(w.miner.chain, t.block, w.resultCh, stopCh); err != nil {
+				log.Warn("Block sealing failed", "err", err)
+				w.pendingTasksMu.Lock()
+				delete(w.pendingTasks, sealHash)
+				w.pendingTasksMu.Unlock()
+			}
+
+		case <-w.exitCh:
+			interrupt()
+			return
+		}
+	}
+}
+
+// resultLoop is a standalone goroutine that handles sealing results and inserts
+// the sealed block into the canonical chain.
+func (w *worker) resultLoop() {
+	defer w.wg.Done()
+	for {
+		select {
+		case block := <-w.resultCh:
+			if block == nil {
+				continue
+			}
+			// Skip duplicate results caused by resubmitting.
+			if w.miner.chain.HasBlock(block.Hash(), block.NumberU64()) {
+				continue
+			}
+			sealhash := w.miner.engine.SealHash(block.Header())
+
+			w.pendingTasksMu.RLock()
+			t, exist := w.pendingTasks[sealhash]
+			w.pendingTasksMu.RUnlock()
+
+			if _, err := w.miner.chain.InsertChain(types.Blocks{block}); err != nil {
+				log.Error("Clique: failed to insert sealed block",
+					"number", block.Number(), "hash", block.Hash(), "err", err)
+			} else {
+				var elapsed time.Duration
+				if exist {
+					elapsed = time.Since(t.createdAt)
+				}
+				log.Info("Clique: sealed new block",
+					"number", block.Number(), "hash", block.Hash(),
+					"txs", len(block.Transactions()), "elapsed", common.PrettyDuration(elapsed))
+			}
+
+		case <-w.exitCh:
+			return
+		}
+	}
+}
+
+// commitWork builds one clique block on top of the current head, verifies we
+// are the in-turn signer, updates the pending snapshot, and sends the task to
+// taskLoop for sealing.
+func (w *worker) commitWork(_ *atomic.Int32, timestamp int64) {
+	// Set the coinbase if the worker is running or it's required.
+	var coinbase common.Address
+	if w.isRunning() {
+		w.coinbaseMu.RLock()
+		coinbase = w.coinbase
+		w.coinbaseMu.RUnlock()
+		if coinbase == (common.Address{}) {
+			log.Error("Refusing to mine without coinbase")
+			return
+		}
 	}
 
 	head := w.miner.chain.CurrentHeader()
-	timestamp := uint64(time.Now().Unix())
-	if head.Time >= timestamp {
-		timestamp = head.Time + 1
+	ts := uint64(timestamp)
+	if head.Time >= ts {
+		ts = head.Time + 1
 	}
 
-	result := w.miner.generateWork(ctx, &generateParams{
-		timestamp:  timestamp,
+	result := w.miner.generateWork(context.Background(), &generateParams{
+		timestamp:  ts,
 		forceTime:  false,
 		parentHash: head.Hash(),
 		coinbase:   coinbase,
@@ -290,73 +506,48 @@ func (w *worker) buildAndSeal(ctx context.Context) func() {
 
 	if result.err != nil {
 		log.Error("Clique: failed to build sealing block", "err", result.err)
-		return func() {}
+		return
 	}
-	// For PoSA (Clique), verify we are the in-turn signer before spending time
-	// on sealing. RPC pending-block calls skip this path so they are unaffected.
+
+	// Always refresh the pending snapshot so RPC pending queries see the latest state,
+	// even while the miner is paused.
+	w.updateSnapshot(result)
+
+	// Submit the generated block for consensus sealing only if the worker is running.
+	w.commit(result, coinbase)
+}
+
+// commit submits the generated block to taskLoop for sealing. It is a no-op
+// when the worker is not running (mirrors go-ethereum-13's w.commit pattern).
+func (w *worker) commit(result *newPayloadResult, coinbase common.Address) {
+	if !w.isRunning() {
+		return
+	}
+	// For PoSA (Clique), only seal when we're the in-turn signer.
 	if posa, ok := w.miner.engine.(consensus.PoSA); ok {
 		if !posa.IsInturn(w.miner.chain, result.block.Header(), coinbase) {
 			log.Debug("Clique: not in-turn, skipping seal")
-			return func() {}
-		}
-	}
-	// Save the pre-seal snapshot so PendingBlock reflects the latest work.
-	w.updateSnapshot(result)
-
-	// stopCh is closed to abort the Seal goroutine.
-	stopCh := make(chan struct{})
-	var once sync.Once
-	safeStop := func() { once.Do(func() { close(stopCh) }) }
-
-	// Also abort if the parent context is done.
-	go func() {
-		select {
-		case <-ctx.Done():
-			safeStop()
-		case <-stopCh:
-		}
-	}()
-
-	if err := w.miner.engine.Seal(w.miner.chain, result.block, w.resultCh, stopCh); err != nil {
-		log.Error("Clique: engine.Seal failed", "err", err)
-		safeStop()
-		return func() {}
-	}
-	return safeStop
-}
-
-// resultLoop receives sealed blocks from the sealing engine and inserts them
-// into the canonical chain. It exits when ctx is cancelled.
-func (w *worker) resultLoop(ctx context.Context) {
-	for {
-		select {
-		case <-ctx.Done():
 			return
-
-		case block, ok := <-w.resultCh:
-			if !ok || block == nil {
-				continue
-			}
-			if _, err := w.miner.chain.InsertChain(types.Blocks{block}); err != nil {
-				log.Error("Clique: failed to insert sealed block",
-					"number", block.Number(), "hash", block.Hash(), "err", err)
-			} else {
-				log.Info("Clique: sealed new block",
-					"number", block.Number(), "hash", block.Hash(),
-					"txs", len(block.Transactions()), "elapsed", common.PrettyDuration(time.Since(time.Unix(int64(block.Time()), 0))))
-			}
 		}
+	}
+	select {
+	case w.taskCh <- &task{
+		receipts:  result.receipts,
+		state:     result.stateDB,
+		block:     result.block,
+		createdAt: time.Now(),
+	}:
+	case <-w.exitCh:
 	}
 }
 
 // ---------------------------------------------------------------------------
-// The functions below are the core block-building machinery (generateWork and
-// helpers). They live on *Miner so payload_building.go and getPending() can
-// also call them directly without going through the sealing loop.
+// Block-building machinery (generateWork and helpers). These live on *Miner so
+// payload_building.go and getPending() can call them without touching the
+// sealing loop.
 // ---------------------------------------------------------------------------
 
 // maxBlobsPerBlock returns the maximum number of blobs per block.
-// Users can specify the maximum number of blobs per block if necessary.
 func (miner *Miner) maxBlobsPerBlock(time uint64) int {
 	maxBlobs := eip4844.MaxBlobsPerBlock(miner.chainConfig, time)
 	if miner.config.MaxBlobsPerBlock != 0 {
