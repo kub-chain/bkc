@@ -246,6 +246,11 @@ func New(config *params.ChainConfig, db ethdb.Database, ethAPI EthAPI, contractC
 }
 
 func (c *Clique) isToSystemContract(to common.Address, snap *Snapshot) bool {
+	// Reject zero address early: unset config fields default to zero, and we
+	// must not classify user txs to 0x000...000 as system transactions.
+	if to == (common.Address{}) {
+		return false
+	}
 	systemContracts := map[common.Address]bool{
 		c.config.Clique.ValidatorContractV2: true,
 		c.config.Clique.ValidatorContract:   true,
@@ -947,7 +952,9 @@ func (c *Clique) Finalize(chain consensus.ChainHeaderReader, header *types.Heade
 	}
 
 	if isSpanCommitmentBlock(chain.Config(), header.Number) {
-		if err := c.commitSpan(c.val, statedb, header, cx, &txs, &sysReceipts, &systemTxs, gasPtr, false); err != nil {
+		// Use header.Coinbase as the sender so that both the mining path (c.val == header.Coinbase)
+		// and the verification path (c.val == zero address) produce the correct system-tx sender.
+		if err := c.commitSpan(header.Coinbase, statedb, header, cx, &txs, &sysReceipts, &systemTxs, gasPtr, false); err != nil {
 			log.Error("Finalize: commitSpan failed", "err", err)
 			return
 		}

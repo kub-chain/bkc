@@ -2595,7 +2595,7 @@ func SetupCliqueMining(ctx *cli.Context, stack *node.Node, eth *eth.Ethereum) {
 	}
 	cliqueEngine.Authorize(etherbase, wallet.SignData, wallet.SignTx)
 
-	// Set the coinbase and start the sealing loop.
+	// Set the coinbase; the sealing loop is started by the caller via RegisterLifecycle.
 	eth.Miner().SetCoinbase(etherbase)
 	log.Info("Clique mining configured", "etherbase", etherbase)
 }
