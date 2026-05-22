@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/accounts"
+	"github.com/ethereum/go-ethereum/accounts/keystore"
 	"github.com/ethereum/go-ethereum/cmd/utils"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/eth"
@@ -343,16 +344,22 @@ func startNode(ctx *cli.Context, stack *node.Node, ethBackend *eth.Ethereum, isC
 	// Start up the node itself
 	utils.StartNode(ctx, stack, isConsole)
 
+	// Unlock any keystore accounts requested with --unlock so that the clique
+	// signer can be authorized (either now by --mine or later by miner_start).
+	unlockAccounts(ctx, stack)
+
+	// Pre-configure the miner's coinbase from --miner.etherbase. Without this,
+	// `miner.start()` via RPC would fail with "Refusing to mine without coinbase".
+	if ctx.IsSet(utils.MinerEtherbaseFlag.Name) && ethBackend != nil {
+		ethBackend.Miner().SetCoinbase(common.HexToAddress(ctx.String(utils.MinerEtherbaseFlag.Name)))
+	}
+
 	// If --mine is set, start sealing after the node is up (mirrors geth-13 pattern:
 	// the flag configures mining, it does not register the lifecycle).
 	if ctx.Bool(utils.MiningEnabledFlag.Name) && ethBackend != nil {
 		if err := ethBackend.StartMining(); err != nil {
 			utils.Fatalf("Failed to start mining: %v", err)
 		}
-	}
-
-	if ctx.IsSet(utils.UnlockedAccountFlag.Name) {
-		log.Warn(`The "unlock" flag has been deprecated and has no effect`)
 	}
 
 	// Register wallet event handlers to open and auto-derive wallets
@@ -418,5 +425,35 @@ func startNode(ctx *cli.Context, stack *node.Node, ethBackend *eth.Ethereum, isC
 				}
 			}
 		}()
+	}
+}
+
+// unlockAccounts unlocks keystore accounts named by --unlock using the password
+// file specified with --password. Mirrors the go-ethereum-13 pattern so the
+// clique signer can be authorized at startup (--mine) or later at runtime (RPC
+// miner_start) without bouncing through SetupCliqueMining.
+func unlockAccounts(ctx *cli.Context, stack *node.Node) {
+	addrs := utils.SplitAndTrim(ctx.String(utils.UnlockedAccountFlag.Name))
+	if len(addrs) == 0 {
+		return
+	}
+	if !stack.Config().InsecureUnlockAllowed && stack.Config().ExtRPCEnabled() {
+		utils.Fatalf("Account unlock with HTTP access is forbidden!")
+	}
+	backends := stack.AccountManager().Backends(keystore.KeyStoreType)
+	if len(backends) == 0 {
+		log.Warn("Failed to unlock accounts, keystore is not available")
+		return
+	}
+	ks := backends[0].(*keystore.KeyStore)
+	passwords := utils.MakePasswordList(ctx)
+	for i, addr := range addrs {
+		account := accounts.Account{Address: common.HexToAddress(addr)}
+		prompt := fmt.Sprintf("Unlocking account %s", addr)
+		pw := utils.GetPassPhraseWithList(prompt, false, i, passwords)
+		if err := ks.Unlock(account, pw); err != nil {
+			utils.Fatalf("Failed to unlock account %s: %v", addr, err)
+		}
+		log.Info("Unlocked account", "address", account.Address.Hex())
 	}
 }

@@ -204,6 +204,11 @@ func (miner *Miner) SetEtherbase(addr common.Address) {
 	miner.SetCoinbase(addr)
 }
 
+// GetCoinbase returns the currently configured coinbase address.
+func (miner *Miner) GetCoinbase() common.Address {
+	return miner.worker.getCoinbase()
+}
+
 // Hashrate returns the current mining hashrate. Always 0 for Clique PoA.
 func (miner *Miner) Hashrate() uint64 { return 0 }
 

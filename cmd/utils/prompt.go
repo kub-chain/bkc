@@ -45,3 +45,16 @@ func GetPassPhrase(text string, confirmation bool) string {
 	}
 	return password
 }
+
+// GetPassPhraseWithList retrieves the password associated with an account, either fetched
+// from a list of preloaded passphrases, or requested interactively from the user.
+// Mirrors the go-ethereum-13 helper.
+func GetPassPhraseWithList(text string, confirmation bool, index int, passwords []string) string {
+	if len(passwords) > 0 {
+		if index < len(passwords) {
+			return passwords[index]
+		}
+		return passwords[len(passwords)-1]
+	}
+	return GetPassPhrase(text, confirmation)
+}

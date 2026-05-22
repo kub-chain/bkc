@@ -308,12 +308,6 @@ func makeFullNode(ctx *cli.Context) (*node.Node, *eth.Ethereum) {
 		blsyncer := blsync.NewClient(utils.MakeBeaconLightConfig(ctx))
 		blsyncer.SetEngineRPC(rpc.DialInProc(srv))
 		stack.RegisterLifecycle(blsyncer)
-	} else if ctx.Bool(utils.MiningEnabledFlag.Name) {
-		// Clique mining mode: unlock the signer account and wire signing callbacks.
-		// The engine API is intentionally NOT registered so that no external CL or
-		// SimulatedBeacon can interfere with clique block production.
-		// Mining is started in startNode() via eth.StartMining() after the node is up.
-		utils.SetupCliqueMining(ctx, stack, eth)
 	} else {
 		// Launch the engine API for interacting with external consensus client.
 		err := catalyst.Register(stack, eth)

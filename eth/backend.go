@@ -20,6 +20,7 @@ package eth
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/big"
@@ -439,8 +440,30 @@ func (s *Ethereum) ResetWithGenesisBlock(gb *types.Block) {
 
 func (s *Ethereum) Miner() *miner.Miner { return s.miner }
 
-func (s *Ethereum) StartMining() error { return s.miner.Start() }
-func (s *Ethereum) StopMining()        { s.miner.Stop() } //nolint:errcheck
+// StartMining configures the consensus engine for sealing and starts the miner.
+// Mirrors the go-ethereum-13 pattern: usable both at startup (via --mine) and at
+// runtime (via the miner_start RPC). The coinbase must be set beforehand
+// (e.g. through --miner.etherbase or miner.setEtherbase), and the corresponding
+// signer account must be present in the keystore (unlocked via --unlock).
+func (s *Ethereum) StartMining() error {
+	eb := s.miner.GetCoinbase()
+	if eb == (common.Address{}) {
+		log.Error("Cannot start mining without etherbase")
+		return errors.New("etherbase missing: set --miner.etherbase or call miner.setEtherbase")
+	}
+	if clique, ok := s.engine.(*clique.Clique); ok {
+		wallet, err := s.accountManager.Find(accounts.Account{Address: eb})
+		if wallet == nil || err != nil {
+			log.Error("Etherbase account unavailable locally", "err", err)
+			return fmt.Errorf("signer missing: %v", err)
+		}
+		clique.Authorize(eb, wallet.SignData, wallet.SignTx)
+	}
+	go s.miner.Start() //nolint:errcheck
+	return nil
+}
+
+func (s *Ethereum) StopMining() { s.miner.Stop() } //nolint:errcheck
 func (s *Ethereum) IsMining() bool     { return s.miner.Mining() }
 
 func (s *Ethereum) AccountManager() *accounts.Manager  { return s.accountManager }

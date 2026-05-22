@@ -188,6 +188,13 @@ func (w *worker) setCoinbase(addr common.Address) {
 	w.coinbaseMu.Unlock()
 }
 
+// getCoinbase returns the coinbase address used when sealing new blocks.
+func (w *worker) getCoinbase() common.Address {
+	w.coinbaseMu.RLock()
+	defer w.coinbaseMu.RUnlock()
+	return w.coinbase
+}
+
 // setRecommitInterval sends a new recommit interval to newWorkLoop.
 // Blocks until newWorkLoop receives it or the worker is closed.
 func (w *worker) setRecommitInterval(interval time.Duration) {
