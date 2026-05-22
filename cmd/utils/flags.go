@@ -563,6 +563,11 @@ var (
 		Usage:    "Block extra data set by the miner (default = client version)",
 		Category: flags.MinerCategory,
 	}
+	MinerSealerAddressFlag = &cli.StringFlag{
+		Name:     "miner.sealerAddress",
+		Usage:    "0x prefixed public address used as the Clique block signer (defaults to --miner.etherbase, then to the first unlocked account)",
+		Category: flags.MinerCategory,
+	}
 	MinerRecommitIntervalFlag = &cli.DurationFlag{
 		Name:     "miner.recommit",
 		Usage:    "Time interval to recreate the block being mined",
@@ -1279,6 +1284,30 @@ func setNAT(ctx *cli.Context, cfg *p2p.Config) {
 	}
 }
 
+// MakeAddress converts an account specified directly as a hex encoded string or
+// a key index in the key store to an internal account representation. Restored
+// from go-ethereum-13 / old BKC so that setSealerAddress can validate the flag
+// against the keystore at flag-parse time.
+func MakeAddress(ks *keystore.KeyStore, account string) (accounts.Account, error) {
+	if common.IsHexAddress(account) {
+		return accounts.Account{Address: common.HexToAddress(account)}, nil
+	}
+	index, err := strconv.Atoi(account)
+	if err != nil || index < 0 {
+		return accounts.Account{}, fmt.Errorf("invalid account address or index %q", account)
+	}
+	log.Warn("-------------------------------------------------------------------")
+	log.Warn("Referring to accounts by order in the keystore folder is dangerous!")
+	log.Warn("This functionality is deprecated and will be removed in the future!")
+	log.Warn("Please use explicit addresses! (can search via `geth account list`)")
+	log.Warn("-------------------------------------------------------------------")
+	accs := ks.Accounts()
+	if len(accs) <= index {
+		return accounts.Account{}, fmt.Errorf("index %d higher than number of accounts %d", index, len(accs))
+	}
+	return accs[index], nil
+}
+
 // MakePasswordList reads password lines from the file specified by --password.
 // Returns nil when no file is configured; otherwise returns one entry per line
 // with trailing \r stripped (mirrors go-ethereum-13 behaviour).
@@ -1446,9 +1475,6 @@ func MakeDatabaseHandles(max int) int {
 
 // setEtherbase retrieves the etherbase from the directly specified command line flags.
 func setEtherbase(ctx *cli.Context, cfg *ethconfig.Config) {
-	if ctx.IsSet(MinerEtherbaseFlag.Name) {
-		log.Warn("Option --miner.etherbase is deprecated as the etherbase is set by the consensus client post-merge")
-	}
 	if !ctx.IsSet(MinerPendingFeeRecipientFlag.Name) {
 		return
 	}
@@ -1457,6 +1483,27 @@ func setEtherbase(ctx *cli.Context, cfg *ethconfig.Config) {
 		Fatalf("-%s: invalid pending block producer address %q", MinerPendingFeeRecipientFlag.Name, addr)
 	}
 	cfg.Miner.PendingFeeRecipient = common.HexToAddress(addr)
+}
+
+// setSealerAddress retrieves the Clique block-signer address either from the
+// directly specified command line flag (hex address or keystore index) and
+// validates it against the keystore. Mirrors the old BKC helper one-for-one.
+func setSealerAddress(ctx *cli.Context, ks *keystore.KeyStore, cfg *ethconfig.Config) {
+	if !ctx.IsSet(MinerSealerAddressFlag.Name) {
+		return
+	}
+	sealer := ctx.String(MinerSealerAddressFlag.Name)
+	if sealer == "" {
+		return
+	}
+	if ks == nil {
+		Fatalf("No sealer address configured")
+	}
+	account, err := MakeAddress(ks, sealer)
+	if err != nil {
+		Fatalf("Invalid miner sealer address: %v", err)
+	}
+	cfg.Miner.SealerAddress = account.Address
 }
 
 func SetP2PConfig(ctx *cli.Context, cfg *p2p.Config) {
@@ -1755,7 +1802,12 @@ func SetEthConfig(ctx *cli.Context, stack *node.Node, cfg *ethconfig.Config) {
 	flags.CheckExclusive(ctx, DeveloperFlag, ExternalSignerFlag) // Can't use both ephemeral unlocked and external signer
 
 	// Set configurations from CLI flags
+	var ks *keystore.KeyStore
+	if backends := stack.AccountManager().Backends(keystore.KeyStoreType); len(backends) > 0 {
+		ks = backends[0].(*keystore.KeyStore)
+	}
 	setEtherbase(ctx, cfg)
+	setSealerAddress(ctx, ks, cfg)
 	setGPO(ctx, &cfg.GPO)
 	setTxPool(ctx, &cfg.TxPool)
 	setBlobPool(ctx, &cfg.BlobPool)

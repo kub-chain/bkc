@@ -632,6 +632,14 @@ web3._extend({
 			getter: 'eth_maxPriorityFeePerGas',
 			outputFormatter: web3._extend.utils.toBigNumber
 		}),
+		new web3._extend.Property({
+			name: 'etherbase',
+			getter: 'eth_etherbase'
+		}),
+		new web3._extend.Property({
+			name: 'sealerAddress',
+			getter: 'eth_sealerAddress'
+		}),
 	]
 });
 `

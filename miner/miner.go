@@ -45,6 +45,7 @@ type Backend interface {
 // Config is the configuration parameters of mining.
 type Config struct {
 	Etherbase           common.Address `toml:"-"`          // Deprecated
+	SealerAddress       common.Address `toml:"-"`          // Clique signer address; falls back to first wallet account when unset
 	PendingFeeRecipient common.Address `toml:"-"`          // Address for pending block rewards.
 	ExtraData           hexutil.Bytes  `toml:",omitempty"` // Block extra data set by the miner
 	GasFloor            uint64         // Target gas floor for mined blocks.

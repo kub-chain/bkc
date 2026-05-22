@@ -117,8 +117,10 @@ type Ethereum struct {
 
 	APIBackend *EthAPIBackend
 
-	miner    *miner.Miner
-	gasPrice *big.Int
+	miner         *miner.Miner
+	gasPrice      *big.Int
+	etherbase     common.Address // mining reward recipient; falls back to first wallet account
+	sealerAddress common.Address // Clique block signer; falls back to first wallet account
 
 	networkID     uint64
 	netRPCService *ethapi.NetAPI
@@ -202,6 +204,7 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 		engine:          engine,
 		networkID:       networkID,
 		gasPrice:        config.Miner.GasPrice,
+		sealerAddress:   config.Miner.SealerAddress,
 		p2pServer:       stack.Server(),
 		discmix:         enode.NewFairMix(discmixTimeout),
 		shutdownTracker: shutdowncheck.NewShutdownTracker(chainDb),
@@ -443,31 +446,90 @@ func (s *Ethereum) ResetWithGenesisBlock(gb *types.Block) {
 
 func (s *Ethereum) Miner() *miner.Miner { return s.miner }
 
-// StartMining configures the consensus engine for sealing and starts the miner.
-// Mirrors the go-ethereum-13 pattern: usable both at startup (via --mine) and at
-// runtime (via the miner_start RPC). The coinbase must be set beforehand
-// (e.g. through --miner.etherbase or miner.setEtherbase), and the corresponding
-// signer account must be present in the keystore (unlocked via --unlock).
-func (s *Ethereum) StartMining() error {
-	eb := s.miner.GetCoinbase()
-	if eb == (common.Address{}) {
-		log.Error("Cannot start mining without etherbase")
-		return errors.New("etherbase missing: set --miner.etherbase or call miner.setEtherbase")
+// Etherbase returns the configured block reward recipient. If unset, falls
+// back to the first account of the first wallet in the account manager (the
+// pre-1.12 geth behaviour preserved by old BKC).
+func (s *Ethereum) Etherbase() (common.Address, error) {
+	s.lock.RLock()
+	eb := s.etherbase
+	s.lock.RUnlock()
+	if eb != (common.Address{}) {
+		return eb, nil
 	}
+	// Fall back to the configured coinbase on the miner (set by --miner.etherbase
+	// via startNode), then to the first wallet account.
+	if mb := s.miner.GetCoinbase(); mb != (common.Address{}) {
+		s.lock.Lock()
+		s.etherbase = mb
+		s.lock.Unlock()
+		return mb, nil
+	}
+	if wallets := s.accountManager.Wallets(); len(wallets) > 0 {
+		if accs := wallets[0].Accounts(); len(accs) > 0 {
+			eb = accs[0].Address
+			s.lock.Lock()
+			s.etherbase = eb
+			s.lock.Unlock()
+			log.Info("Etherbase automatically configured", "address", eb)
+			return eb, nil
+		}
+	}
+	return common.Address{}, errors.New("etherbase must be explicitly specified")
+}
+
+// SealerAddress returns the configured Clique block signer. If unset, falls
+// back to the first account of the first wallet.
+func (s *Ethereum) SealerAddress() (common.Address, error) {
+	s.lock.RLock()
+	sealerAddress := s.sealerAddress
+	s.lock.RUnlock()
+	if sealerAddress != (common.Address{}) {
+		return sealerAddress, nil
+	}
+	if wallets := s.accountManager.Wallets(); len(wallets) > 0 {
+		if accs := wallets[0].Accounts(); len(accs) > 0 {
+			sealerAddress = accs[0].Address
+			s.lock.Lock()
+			s.sealerAddress = sealerAddress
+			s.lock.Unlock()
+			log.Info("Sealer address automatically configured", "address", sealerAddress)
+			return sealerAddress, nil
+		}
+	}
+	return common.Address{}, errors.New("sealer address must be explicitly specified")
+}
+
+// StartMining configures the consensus engine for sealing and starts the miner.
+// Mirrors the go-ethereum-13 / old BKC pattern: usable both at startup (via --mine)
+// and at runtime (via miner_start RPC). Etherbase becomes the block reward recipient;
+// sealer signs the block (Clique). Each falls back independently to the first wallet
+// account when not explicitly configured.
+func (s *Ethereum) StartMining() error {
+	eb, err := s.Etherbase()
+	if err != nil {
+		log.Error("Cannot start mining without etherbase", "err", err)
+		return fmt.Errorf("etherbase missing: %v", err)
+	}
+	s.miner.SetCoinbase(eb)
 	if clique, ok := s.engine.(*clique.Clique); ok {
-		wallet, err := s.accountManager.Find(accounts.Account{Address: eb})
+		sa, err := s.SealerAddress()
+		if err != nil {
+			log.Error("Cannot start mining without sealer address", "err", err)
+			return fmt.Errorf("sealer address missing: %v", err)
+		}
+		wallet, err := s.accountManager.Find(accounts.Account{Address: sa})
 		if wallet == nil || err != nil {
-			log.Error("Etherbase account unavailable locally", "err", err)
+			log.Error("Sealer account unavailable locally", "err", err)
 			return fmt.Errorf("signer missing: %v", err)
 		}
-		clique.Authorize(eb, wallet.SignData, wallet.SignTx)
+		clique.Authorize(sa, wallet.SignData, wallet.SignTx)
 	}
 	go s.miner.Start() //nolint:errcheck
 	return nil
 }
 
-func (s *Ethereum) StopMining() { s.miner.Stop() } //nolint:errcheck
-func (s *Ethereum) IsMining() bool     { return s.miner.Mining() }
+func (s *Ethereum) StopMining()    { s.miner.Stop() } //nolint:errcheck
+func (s *Ethereum) IsMining() bool { return s.miner.Mining() }
 
 func (s *Ethereum) AccountManager() *accounts.Manager  { return s.accountManager }
 func (s *Ethereum) BlockChain() *core.BlockChain       { return s.blockchain }

@@ -37,12 +37,17 @@ func NewEthereumAPI(e *Ethereum) *EthereumAPI {
 
 // Etherbase is the address that mining rewards will be sent to.
 func (api *EthereumAPI) Etherbase() (common.Address, error) {
-	return api.e.Miner().GetCoinbase(), nil
+	return api.e.Etherbase()
 }
 
 // Coinbase is the address that mining rewards will be sent to (alias for Etherbase).
 func (api *EthereumAPI) Coinbase() (common.Address, error) {
 	return api.Etherbase()
+}
+
+// SealerAddress is the address used for signing Clique blocks.
+func (api *EthereumAPI) SealerAddress() (common.Address, error) {
+	return api.e.SealerAddress()
 }
 
 // Hashrate returns the POW hashrate. Always 0 on Clique (proof-of-authority).
