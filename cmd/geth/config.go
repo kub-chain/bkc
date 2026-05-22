@@ -36,6 +36,7 @@ import (
 	"github.com/ethereum/go-ethereum/cmd/utils"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/eth"
 	"github.com/ethereum/go-ethereum/eth/catalyst"
 	"github.com/ethereum/go-ethereum/eth/ethconfig"
 	"github.com/ethereum/go-ethereum/internal/flags"
@@ -221,7 +222,7 @@ func constructDevModeBanner(ctx *cli.Context, cfg gethConfig) string {
 }
 
 // makeFullNode loads geth configuration and creates the Ethereum backend.
-func makeFullNode(ctx *cli.Context) *node.Node {
+func makeFullNode(ctx *cli.Context) (*node.Node, *eth.Ethereum) {
 	stack, cfg := makeConfigNode(ctx)
 	if ctx.IsSet(utils.OverrideOsaka.Name) {
 		v := ctx.Uint64(utils.OverrideOsaka.Name)
@@ -308,12 +309,11 @@ func makeFullNode(ctx *cli.Context) *node.Node {
 		blsyncer.SetEngineRPC(rpc.DialInProc(srv))
 		stack.RegisterLifecycle(blsyncer)
 	} else if ctx.Bool(utils.MiningEnabledFlag.Name) {
-		// Clique mining mode: unlock the signer account and register the miner
-		// as a node lifecycle. The engine API is intentionally NOT registered so
-		// that no external CL or SimulatedBeacon can interfere with clique block
-		// production.
+		// Clique mining mode: unlock the signer account and wire signing callbacks.
+		// The engine API is intentionally NOT registered so that no external CL or
+		// SimulatedBeacon can interfere with clique block production.
+		// Mining is started in startNode() via eth.StartMining() after the node is up.
 		utils.SetupCliqueMining(ctx, stack, eth)
-		stack.RegisterLifecycle(eth.Miner())
 	} else {
 		// Launch the engine API for interacting with external consensus client.
 		err := catalyst.Register(stack, eth)
@@ -321,7 +321,7 @@ func makeFullNode(ctx *cli.Context) *node.Node {
 			utils.Fatalf("failed to register catalyst service: %v", err)
 		}
 	}
-	return stack
+	return stack, eth
 }
 
 // dumpConfig is the dumpconfig command.

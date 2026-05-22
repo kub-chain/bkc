@@ -605,8 +605,9 @@ func (s *Ethereum) Stop() error {
 	s.dropper.Stop()
 	s.handler.Stop()
 
-	// Note: the clique sealing loop (s.miner) is a node.Lifecycle registered
-	// separately in cmd/geth/config.go, so the node stops it automatically.
+	// Shut down the sealing loop. The miner is not a registered node.Lifecycle;
+	// it is managed here, mirroring the geth-13 pattern where eth.Stop() owns it.
+	s.miner.Close()
 
 	// Then stop everything else.
 	ch := make(chan struct{})
