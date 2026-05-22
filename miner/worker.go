@@ -628,10 +628,6 @@ type generateParams struct {
 	beaconRoot  *common.Hash      // The beacon root (cancun field).
 	slotNum     *uint64           // The slot number (amsterdam field).
 	noTxs       bool              // Flag whether an empty block without any transaction is expected
-
-	forceOverrides    bool // Flag whether we should overwrite extraData and transactions
-	overrideExtraData []byte
-	overrideTxs       []*types.Transaction
 }
 
 // generateWork generates a sealing block based on the given parameters.
@@ -668,27 +664,15 @@ func (miner *Miner) generateWork(ctx context.Context, genParam *generateParams, 
 	work.size += uint64(genParam.withdrawals.Size())
 
 	if !genParam.noTxs {
-		// If forceOverrides is true and overrideTxs is not empty, commit the override transactions
-		// otherwise, fill the block with the current transactions from the txpool
-		if genParam.forceOverrides && len(genParam.overrideTxs) > 0 {
-			for _, tx := range genParam.overrideTxs {
-				work.state.SetTxContext(tx.Hash(), work.tcount)
-				if err := miner.commitTransaction(ctx, work, tx); err != nil {
-					// all passed transactions HAVE to be valid at this point
-					return &newPayloadResult{err: err}
-				}
-			}
-		} else {
-			interrupt := new(atomic.Int32)
-			timer := time.AfterFunc(miner.config.Recommit, func() {
-				interrupt.Store(commitInterruptTimeout)
-			})
-			defer timer.Stop()
+		interrupt := new(atomic.Int32)
+		timer := time.AfterFunc(miner.config.Recommit, func() {
+			interrupt.Store(commitInterruptTimeout)
+		})
+		defer timer.Stop()
 
-			err := miner.fillTransactions(ctx, interrupt, work)
-			if errors.Is(err, errBlockInterruptedByTimeout) {
-				log.Warn("Block building is interrupted", "allowance", common.PrettyDuration(miner.config.Recommit))
-			}
+		err := miner.fillTransactions(ctx, interrupt, work)
+		if errors.Is(err, errBlockInterruptedByTimeout) {
+			log.Warn("Block building is interrupted", "allowance", common.PrettyDuration(miner.config.Recommit))
 		}
 	}
 	body := types.Body{Transactions: work.txs, Withdrawals: genParam.withdrawals}
@@ -775,9 +759,6 @@ func (miner *Miner) prepareWork(ctx context.Context, genParams *generateParams, 
 	// Set the extra field.
 	if len(miner.config.ExtraData) != 0 {
 		header.Extra = miner.config.ExtraData
-	}
-	if genParams.forceOverrides {
-		header.Extra = genParams.overrideExtraData
 	}
 	// Set the randomness field from the beacon chain if it's available.
 	if genParams.random != (common.Hash{}) {
