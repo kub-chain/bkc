@@ -711,20 +711,13 @@ func (c *ChainConfig) Description() string {
 		network = "unknown"
 	}
 	banner += fmt.Sprintf("Chain ID:  %v (%s)\n", c.ChainID, network)
-	switch {
-	case c.Ethash != nil:
-		banner += "Consensus: Beacon (proof-of-stake), merged from Ethash (proof-of-work)\n"
-	case c.Clique != nil:
-		banner += "Consensus: Beacon (proof-of-stake), merged from Clique (proof-of-authority)\n"
-	default:
-		banner += "Consensus: unknown\n"
-	}
+	banner += "Consensus: Clique (proof-of-authority)\n"
 	banner += "\n"
 
-	// Create a list of forks with a short description of them. Forks that only
-	// makes sense for mainnet should be optional at printing to avoid bloating
-	// the output for testnets and private networks.
-	banner += "Pre-Merge hard forks (block based):\n"
+	// Create a list of forks with a short description of them. BKC is a
+	// Clique-only chain, so there is no merge — drop the Pre-Merge / Post-Merge
+	// distinction and the Merge configured section entirely.
+	banner += "Hard forks (block based):\n"
 	banner += fmt.Sprintf(" - Homestead:                   #%-8v\n", c.HomesteadBlock)
 	if c.DAOForkBlock != nil {
 		banner += fmt.Sprintf(" - DAO Fork:                    #%-8v\n", c.DAOForkBlock)
@@ -749,16 +742,7 @@ func (c *ChainConfig) Description() string {
 	}
 	banner += "\n"
 
-	// Add a special section for the merge as it's non-obvious
-	banner += "Merge configured:\n"
-	banner += fmt.Sprintf(" - Total terminal difficulty:  %v\n", c.TerminalTotalDifficulty)
-	if c.MergeNetsplitBlock != nil {
-		banner += fmt.Sprintf(" - Merge netsplit block:       #%-8v\n", c.MergeNetsplitBlock)
-	}
-	banner += "\n"
-
-	// Create a list of forks post-merge
-	banner += "Post-Merge hard forks (timestamp based):\n"
+	banner += "Hard forks (timestamp based):\n"
 	if c.ShanghaiTime != nil {
 		banner += fmt.Sprintf(" - Shanghai:                    @%-10v\n", *c.ShanghaiTime)
 	}
