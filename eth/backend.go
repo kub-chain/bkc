@@ -436,6 +436,9 @@ func (s *Ethereum) APIs() []rpc.API {
 		}, {
 			Namespace: "net",
 			Service:   s.netRPCService,
+		}, {
+			Namespace: "clique",
+			Service:   clique.NewAPI(s.blockchain, s.engine.(*clique.Clique)),
 		},
 	}...)
 }
