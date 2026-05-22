@@ -136,7 +136,7 @@ type handler struct {
 
 	downloader     *downloader.Downloader
 	txFetcher      *fetcher.TxFetcher
-	blockFetcher   *fetcher.BlockFetcher // PoSA legacy block-gossip fetcher; nil on non-PoSA chains
+	blockFetcher   *fetcher.BlockFetcher // PoSA legacy block-gossip fetcher
 	peers          *peerSet
 	txBroadcastKey [16]byte
 
@@ -204,31 +204,28 @@ func newHandler(config *handlerConfig) (*handler, error) {
 	}
 	h.txFetcher = fetcher.NewTxFetcher(h.chain, validateMeta, addTxs, fetchTx, h.removePeer)
 
-	// On PoSA chains, set up the legacy block-gossip fetcher so peers can sync
-	// without an engine API. The callbacks below close over h, but BroadcastBlock
-	// is gated on usesLegacyBlockGossip so it's safe to wire unconditionally.
-	if h.usesLegacyBlockGossip() {
-		getBlockByHash := func(hash common.Hash) *types.Block {
-			return h.chain.GetBlockByHash(hash)
-		}
-		verifyHeader := func(header *types.Header) error {
-			return h.chain.Engine().VerifyHeader(h.chain, header)
-		}
-		chainHeight := func() uint64 {
-			return h.chain.CurrentBlock().Number.Uint64()
-		}
-		h.blockFetcher = fetcher.NewBlockFetcher(
-			false, // not light
-			h.chain.GetHeaderByHash,
-			getBlockByHash,
-			verifyHeader,
-			h.BroadcastBlock,
-			chainHeight,
-			h.chain.InsertHeaderChain,
-			h.chain.InsertChain,
-			h.removePeer,
-		)
+	// Legacy block-gossip fetcher: BKC is a Clique-only chain and propagates blocks
+	// via eth/66 NewBlock/NewBlockHashes messages (no engine API).
+	getBlockByHash := func(hash common.Hash) *types.Block {
+		return h.chain.GetBlockByHash(hash)
 	}
+	verifyHeader := func(header *types.Header) error {
+		return h.chain.Engine().VerifyHeader(h.chain, header)
+	}
+	chainHeight := func() uint64 {
+		return h.chain.CurrentBlock().Number.Uint64()
+	}
+	h.blockFetcher = fetcher.NewBlockFetcher(
+		false, // not light
+		h.chain.GetHeaderByHash,
+		getBlockByHash,
+		verifyHeader,
+		h.BroadcastBlock,
+		chainHeight,
+		h.chain.InsertHeaderChain,
+		h.chain.InsertChain,
+		h.removePeer,
+	)
 	return h, nil
 }
 
@@ -468,23 +465,18 @@ func (h *handler) Start(maxPeers int) {
 	go h.blockRangeLoop(h.blockRange)
 
 	// PoSA legacy block gossip: broadcast newly imported / mined blocks to
-	// peers via the eth/66-style NewBlock + NewBlockHashes messages. Gated
-	// to clique-based chains; mainline post-merge chains rely on the engine
-	// API instead.
-	if h.usesLegacyBlockGossip() {
-		h.wg.Add(1)
-		go h.minedBroadcastLoop()
-		h.blockFetcher.Start()
+	// peers via the eth/66-style NewBlock + NewBlockHashes messages.
+	h.wg.Add(1)
+	go h.minedBroadcastLoop()
+	h.blockFetcher.Start()
 
-		// chainSyncer drives downloader.BeaconSync from peer head announcements
-		// (there is no consensus layer on PoSA chains to push forkchoice updates).
-		// It handles deep-gap catch-up after restarts or downtime; live blocks
-		// flow through h.blockFetcher. The syncer also marks the node synced
-		// once it is caught up with peers, so we don't need the legacy
-		// unconditional enableSyncedFeatures() call here.
-		h.wg.Add(1)
-		go h.chainSyncer()
-	}
+	// chainSyncer drives downloader.BeaconSync from peer head announcements
+	// (there is no consensus layer on Clique to push forkchoice updates).
+	// It handles deep-gap catch-up after restarts or downtime; live blocks
+	// flow through h.blockFetcher. The syncer also marks the node synced
+	// once it is caught up with peers.
+	h.wg.Add(1)
+	go h.chainSyncer()
 
 	// start sync handlers
 	h.txFetcher.Start()
@@ -494,16 +486,8 @@ func (h *handler) Start(maxPeers int) {
 	go h.protoTracker()
 }
 
-// usesLegacyBlockGossip reports whether this chain drives block propagation
-// via the legacy eth/66 NewBlock messages (PoSA private networks) rather than
-// the engine API (mainnet/holesky/sepolia).
-func (h *handler) usesLegacyBlockGossip() bool {
-	return h.chain.Config().Clique != nil
-}
-
 // BroadcastBlock either propagates a full block to a subset of peers or
 // announces its availability via NewBlockHashes, depending on `propagate`.
-// Used only on PoSA chains; see usesLegacyBlockGossip.
 func (h *handler) BroadcastBlock(block *types.Block, propagate bool) {
 	hash := block.Hash()
 	peers := h.peers.peersWithoutBlock(hash)
@@ -668,9 +652,7 @@ func (h *handler) Stop() {
 	h.txsSub.Unsubscribe() // quits txBroadcastLoop
 	h.blockRange.stop()
 	h.txFetcher.Stop()
-	if h.blockFetcher != nil {
-		h.blockFetcher.Stop()
-	}
+	h.blockFetcher.Stop()
 	h.downloader.Terminate()
 
 	// Quit chainSync and txsync64.

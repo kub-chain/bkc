@@ -98,12 +98,6 @@ func (h *ethHandler) Handle(peer *eth.Peer, packet eth.Packet) error {
 // handleBlockAnnounces is invoked from a peer's message handler when it transmits a
 // batch of block announcements for the local node to process.
 func (h *ethHandler) handleBlockAnnounces(peer *eth.Peer, hashes []common.Hash, numbers []uint64) error {
-	// Legacy PoSA path; non-PoSA chains never construct the block fetcher
-	// so we silently drop the announce. Mainline post-merge nodes won't
-	// see this message either way (no peer in the wild sends it).
-	if h.blockFetcher == nil {
-		return nil
-	}
 	// Schedule all the unknown hashes for retrieval
 	var (
 		unknownHashes  = make([]common.Hash, 0, len(hashes))
@@ -132,9 +126,6 @@ func (h *ethHandler) handleBlockAnnounces(peer *eth.Peer, hashes []common.Hash, 
 // announced TD to refresh peer.SetHead so the catch-up loop has a fresh
 // target. eth/69+ peers update through BlockRangeUpdate independently.
 func (h *ethHandler) handleBlockBroadcast(peer *eth.Peer, block *types.Block, td *big.Int) error {
-	if h.blockFetcher == nil {
-		return nil
-	}
 	// Schedule the block for import
 	if err := h.blockFetcher.Enqueue(peer.ID(), block); err != nil {
 		return err
