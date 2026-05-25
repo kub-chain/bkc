@@ -89,12 +89,6 @@ func (p *StateProcessor) Process(ctx context.Context, block *types.Block, stated
 	context = NewEVMBlockContext(header, p.chain, nil)
 	evm := vm.NewEVM(context, tracingStateDB, config, cfg)
 
-	// EIP-4788: call the BeaconRoots system contract with the parent beacon root.
-	// Skipped on clique chains: there is no beacon CL, the beacon root is the zero
-	// hash, and the BeaconRoots contract is not deployed at genesis.
-	if beaconRoot := block.BeaconRoot(); beaconRoot != nil && config.Clique == nil {
-		ProcessBeaconBlockRoot(*beaconRoot, evm)
-	}
 	// EIP-2935 / UBT: store the parent block hash in the history storage contract.
 	// Kept on clique: the contract is EL-internal and does not require a beacon CL.
 	if config.IsPrague(block.Number(), block.Time()) || config.IsUBT(block.Number(), block.Time()) {
@@ -131,11 +125,6 @@ func (p *StateProcessor) Process(ctx context.Context, block *types.Block, stated
 		allLogs = append(allLogs, receipt.Logs...)
 		spanEnd(nil)
 	}
-	requests, err := postExecution(ctx, config, block, allLogs, evm)
-	if err != nil {
-		return nil, err
-	}
-
 	// Finalize the block, applying any consensus engine specific extras (e.g. block rewards).
 	// Pass the underlying statedb (not tracingStateDB) so PoSA system-tx contract calls
 	// can type-assert to *state.StateDB.
@@ -147,38 +136,10 @@ func (p *StateProcessor) Process(ctx context.Context, block *types.Block, stated
 
 	return &ProcessResult{
 		Receipts: receipts,
-		Requests: requests,
+		Requests: nil, // Clique has no beacon CL; EIP-6110/7002/7251 requests are never collected
 		Logs:     allLogs,
 		GasUsed:  totalGas,
 	}, nil
-}
-
-// postExecution processes the post-execution system calls if Prague is enabled.
-func postExecution(ctx context.Context, config *params.ChainConfig, block *types.Block, allLogs []*types.Log, evm *vm.EVM) (requests [][]byte, err error) {
-	_, _, spanEnd := telemetry.StartSpan(ctx, "core.postExecution")
-	defer spanEnd(&err)
-
-	// Collect EL→CL requests (EIP-6110 deposits, EIP-7002 exits, EIP-7251 consolidations)
-	// if Prague is enabled. Clique chains have no beacon CL to consume these requests and
-	// do not deploy the associated system contracts, so the collection is skipped.
-	// RequestsHash is enforced as EmptyRequestsHash by the clique consensus engine.
-	if config.IsPrague(block.Number(), block.Time()) && config.Clique == nil {
-		requests = [][]byte{}
-		// EIP-6110
-		if err := ParseDepositLogs(&requests, allLogs, config); err != nil {
-			return requests, fmt.Errorf("failed to parse deposit logs: %w", err)
-		}
-		// EIP-7002
-		if err := ProcessWithdrawalQueue(&requests, evm); err != nil {
-			return requests, fmt.Errorf("failed to process withdrawal queue: %w", err)
-		}
-		// EIP-7251
-		if err := ProcessConsolidationQueue(&requests, evm); err != nil {
-			return requests, fmt.Errorf("failed to process consolidation queue: %w", err)
-		}
-	}
-
-	return requests, nil
 }
 
 // ApplyTransactionWithEVM attempts to apply a transaction to the given state database

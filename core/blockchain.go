@@ -1948,18 +1948,12 @@ func (bc *BlockChain) insertChain(ctx context.Context, chain types.Blocks, setHe
 			log.Debug("Abort during block processing")
 			break
 		}
-		// If the block is known (in the middle of the chain), it's a special case for
-		// Clique blocks where they can share state among each other, so importing an
-		// older block might complete the state of the subsequent one. In this case,
-		// just skip the block (we already validated it once fully (and crashed), since
-		// its header and body was already in the database). But if the corresponding
-		// snapshot layer is missing, forcibly rerun the execution to build it.
+		// If the block is known (in the middle of the chain), Clique blocks can share
+		// state among each other so importing an older block might complete the state
+		// of the subsequent one. Just skip it (already validated once fully). But if
+		// the corresponding snapshot layer is missing, forcibly rerun to build it.
 		if bc.skipBlock(err, it) {
-			logger := log.Debug
-			if bc.chainConfig.Clique == nil {
-				logger = log.Warn
-			}
-			logger("Inserted known block", "number", block.Number(), "hash", block.Hash(),
+			log.Debug("Inserted known block", "number", block.Number(), "hash", block.Hash(),
 				"uncles", len(block.Uncles()), "txs", len(block.Transactions()), "gas", block.GasUsed(),
 				"root", block.Root())
 
