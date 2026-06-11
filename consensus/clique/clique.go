@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"math/rand"
 	"sync"
@@ -1606,11 +1607,22 @@ func binarySearch(array []uint64, search uint64) int {
 	return left
 }
 
+// randomRangeInclusive produces unbiased pseudo random in the range [min, max]. Uses rand.Uint64() and can be seeded beforehand.
 func randomRangeInclusive(min uint64, max uint64, r *rand.Rand) uint64 {
 	if max <= min {
-		return min
+		return max
 	}
-	return min + uint64(r.Int63n(int64(max-min+1)))
+
+	rangeLength := max - min + 1
+	maxAllowedValue := math.MaxUint64 - math.MaxUint64%rangeLength - 1
+	randomValue := r.Uint64()
+
+	// reject anything that is beyond the reminder to avoid bias
+	for randomValue >= maxAllowedValue {
+		randomValue = r.Uint64()
+	}
+
+	return min + randomValue%rangeLength
 }
 
 func createWeightedRanges(weights []uint64) ([]uint64, uint64) {

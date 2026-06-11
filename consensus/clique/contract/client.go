@@ -661,7 +661,7 @@ func (cc *ContractClient) applyTransaction(
 	nonce := state.GetNonce(msg.From())
 	expectedTx := types.NewTransaction(nonce, *msg.To(), msg.Value(), msg.Gas(), msg.GasPrice(), msg.Data())
 	expectedHash := cc.signer.Hash(expectedTx)
-	if msg.From() == cc.val && mining {
+	if msg.From() == cc.val && mining && cc.signTxFn != nil {
 		expectedTx, err = cc.signTxFn(accounts.Account{Address: msg.From()}, expectedTx, cc.config.ChainID)
 		if err != nil {
 			return err
