@@ -27,6 +27,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus"
+	"github.com/ethereum/go-ethereum/consensus/clique"
 	"github.com/ethereum/go-ethereum/consensus/misc/eip1559"
 	"github.com/ethereum/go-ethereum/consensus/misc/eip4844"
 	"github.com/ethereum/go-ethereum/core"
@@ -128,13 +129,13 @@ type worker struct {
 	chainHeadSub event.Subscription
 
 	// Internal goroutine pipeline channels.
-	newWorkCh          chan *newWorkReq         // newWorkLoop → mainLoop
-	taskCh             chan *task               // mainLoop → taskLoop
-	resultCh           chan *types.Block        // taskLoop (engine.Seal) → resultLoop
-	startCh            chan struct{}             // worker.start() → newWorkLoop
-	exitCh             chan struct{}             // closed by close() to terminate all goroutines
-	resubmitIntervalCh chan time.Duration        // SetRecommitInterval → newWorkLoop
-	resubmitAdjustCh   chan *intervalAdjust     // internal feedback → newWorkLoop
+	newWorkCh          chan *newWorkReq     // newWorkLoop → mainLoop
+	taskCh             chan *task           // mainLoop → taskLoop
+	resultCh           chan *types.Block    // taskLoop (engine.Seal) → resultLoop
+	startCh            chan struct{}        // worker.start() → newWorkLoop
+	exitCh             chan struct{}        // closed by close() to terminate all goroutines
+	resubmitIntervalCh chan time.Duration   // SetRecommitInterval → newWorkLoop
+	resubmitAdjustCh   chan *intervalAdjust // internal feedback → newWorkLoop
 
 	// Pending seal tasks: sealhash → task (used by resultLoop to get elapsed time).
 	pendingTasksMu sync.RWMutex
@@ -173,6 +174,14 @@ func newWorker(miner *Miner) *worker {
 		recommit = minRecommitInterval
 	}
 
+	// BBT: deadline-interrupt — log when the opt-in deadline feature is active
+	// so operators can confirm it from startup logs. Implies the recommit cycle
+	// is disabled (see newWorkLoop).
+	if miner.config.DelayLeftOver != nil {
+		log.Info("miner: deadline-bounded block production enabled (recommit cycle disabled)",
+			"delayLeftOver", *miner.config.DelayLeftOver)
+	}
+
 	w.wg.Add(4)
 	go w.mainLoop()
 	go w.newWorkLoop(recommit)
@@ -209,7 +218,6 @@ func (w *worker) start() {
 	w.running.Store(true)
 	w.startCh <- struct{}{}
 }
-
 
 // stop clears the running flag. Goroutines continue to run but will not
 // produce new sealed blocks.
@@ -306,7 +314,17 @@ func (w *worker) newWorkLoop(recommit time.Duration) {
 		case <-w.exitCh:
 			return
 		}
-		timer.Reset(recommit)
+		// BBT: deadline-interrupt — when the feature is active the recommit
+		// cycle is disabled (the timer is never re-armed): on clique with
+		// sleep-and-sign seal and 1s slots the recommit timer aligns with the
+		// slot boundary and only issues mid-slot commitWorks that fire the
+		// deadline timer immediately, producing empty competing seals that race
+		// the legitimate full block. Leaving the timer stopped makes the
+		// recommit branch inert so exactly one commitWork runs per slot, driven
+		// only by ChainHeadEvent.
+		if w.miner.config.DelayLeftOver == nil {
+			timer.Reset(recommit)
+		}
 		w.newTxs.Store(0)
 	}
 	// clearPending removes stale pending tasks.
@@ -333,6 +351,14 @@ func (w *worker) newWorkLoop(recommit time.Duration) {
 			commit(commitInterruptNewHead)
 
 		case <-timer.C:
+			// BBT: deadline-interrupt — when the feature is active this branch
+			// is unreachable: the timer is never re-armed (see commit closure
+			// above), so the recommit cadence cannot fight the slot-deadline
+			// timer. The guard here is belt-and-suspenders for the event that
+			// the timer fires once before being abandoned.
+			if w.miner.config.DelayLeftOver != nil {
+				continue
+			}
 			// Recommit: only if running and there are new transactions.
 			if w.isRunning() && w.miner.chainConfig.Clique.Period > 0 {
 				if w.newTxs.Load() == 0 {
@@ -460,6 +486,7 @@ func (w *worker) resultLoop() {
 			t, exist := w.pendingTasks[sealhash]
 			w.pendingTasksMu.RUnlock()
 
+			writeStart := time.Now()
 			if _, err := w.miner.chain.InsertChain(types.Blocks{block}); err != nil {
 				log.Error("Clique: failed to insert sealed block",
 					"number", block.Number(), "hash", block.Hash(), "err", err)
@@ -471,6 +498,37 @@ func (w *worker) resultLoop() {
 				log.Info("Clique: sealed new block",
 					"number", block.Number(), "hash", block.Hash(),
 					"txs", len(block.Transactions()), "elapsed", common.PrettyDuration(elapsed))
+
+				// BBT: deadline-interrupt — write-elapsed + slot-slack telemetry.
+				// pastHeaderTime = now - header.Time. On clique with
+				// sleep-and-sign seal, Seal sleeps until exactly header.Time then
+				// signs, so by the time the block is inserted we are always at
+				// least writeElapsed past header.Time — a small structural
+				// lateness that is not a problem. The smoking-gun condition is
+				// whether we've eaten into the next slot's safety budget, i.e.
+				// pastHeaderTime > DelayLeftOver: then the next commitWork's
+				// deadline timer fires effectively immediately. The threshold
+				// defaults to DefaultDelayLeftOver when the feature is off so the
+				// Warn still fires on genuinely catastrophic slowdowns. This
+				// signal is independent of the deadline-interrupt feature.
+				writeElapsed := time.Since(writeStart)
+				pastHeaderTime := time.Since(time.Unix(int64(block.Time()), 0))
+				lateThreshold := DefaultDelayLeftOver
+				if w.miner.config.DelayLeftOver != nil {
+					lateThreshold = *w.miner.config.DelayLeftOver
+				}
+				if pastHeaderTime > lateThreshold {
+					log.Warn("miner/phase block finished AFTER header.Time + DelayLeftOver — chain behind schedule",
+						"number", block.Number(), "txs", len(block.Transactions()),
+						"gas", block.GasUsed(), "writeElapsed", common.PrettyDuration(writeElapsed),
+						"pastHeaderTime", common.PrettyDuration(pastHeaderTime),
+						"threshold", common.PrettyDuration(lateThreshold))
+				} else {
+					log.Info("miner/phase block write complete",
+						"number", block.Number(), "txs", len(block.Transactions()),
+						"gas", block.GasUsed(), "writeElapsed", common.PrettyDuration(writeElapsed),
+						"pastHeaderTime", common.PrettyDuration(pastHeaderTime))
+				}
 			}
 
 		case <-w.exitCh:
@@ -482,7 +540,7 @@ func (w *worker) resultLoop() {
 // commitWork builds one clique block on top of the current head, verifies we
 // are the in-turn signer, updates the pending snapshot, and sends the task to
 // taskLoop for sealing.
-func (w *worker) commitWork(_ *atomic.Int32, timestamp int64) {
+func (w *worker) commitWork(interrupt *atomic.Int32, timestamp int64) {
 	// Set the coinbase if the worker is running or it's required.
 	var coinbase common.Address
 	if w.isRunning() {
@@ -501,6 +559,18 @@ func (w *worker) commitWork(_ *atomic.Int32, timestamp int64) {
 		ts = head.Time + 1
 	}
 
+	// BBT: deadline-interrupt — when the feature is enabled, thread the
+	// newWorkLoop-supplied interrupt into generateWork so transaction packing
+	// stops at the slot deadline (header.Time-DelayLeftOver, armed inside
+	// generateWork once the real header exists) and the partial block ships on
+	// time. When disabled (DelayLeftOver == nil) the interrupt is NOT passed, so
+	// generateWork falls back to its original config.Recommit local timer —
+	// keeping this path byte-identical to current behavior.
+	var genInterrupt *atomic.Int32
+	if w.miner.config.DelayLeftOver != nil {
+		genInterrupt = interrupt
+	}
+
 	result := w.miner.generateWork(context.Background(), &generateParams{
 		timestamp:  ts,
 		forceTime:  false,
@@ -508,6 +578,7 @@ func (w *worker) commitWork(_ *atomic.Int32, timestamp int64) {
 		coinbase:   coinbase,
 		random:     common.Hash{},
 		noTxs:      false,
+		interrupt:  genInterrupt,
 	}, false)
 
 	if result.err != nil {
@@ -627,6 +698,54 @@ type generateParams struct {
 	beaconRoot  *common.Hash      // The beacon root (cancun field).
 	slotNum     *uint64           // The slot number (amsterdam field).
 	noTxs       bool              // Flag whether an empty block without any transaction is expected
+
+	// BBT: deadline-interrupt — externally-owned interrupt for the clique mining
+	// loop. When non-nil, generateWork packs transactions against THIS interrupt
+	// (armed by commitWork's scheduleStopTimer at the slot deadline) instead of
+	// creating its own config.Recommit-based timer. Left nil by the payload
+	// paths (getPending/buildPayload), which keep their original behavior — so
+	// the disabled path stays byte-identical.
+	interrupt *atomic.Int32
+}
+
+// scheduleStopTimer arms a time.AfterFunc that flips the interrupt to
+// commitInterruptTimeout when the block's time budget elapses, computed as
+// header.Time minus the configured DelayLeftOver safety margin.
+//
+// Returns nil (a no-op) if the feature is disabled (DelayLeftOver == nil), the
+// engine doesn't support deadlines, or the deadline has already passed. In the
+// already-passed case it fires the interrupt IMMEDIATELY via CAS so the
+// in-flight commitTransactions returns at once and the block still seals —
+// rather than the loop hanging on an expired slot forever.
+//
+// Engine support is detected by type-assertion to *clique.Clique rather than
+// adding Delay() to the consensus.Engine interface — keeps the change
+// clique-scoped and avoids touching ethash / beacon.
+//
+// DelayLeftOver, when non-nil, is guaranteed positive (validated at flag-parse
+// time in cmd/utils.setMiner) so there is no <=0 guard here.
+//
+// BBT: deadline-interrupt
+func (miner *Miner) scheduleStopTimer(header *types.Header, interrupt *atomic.Int32) *time.Timer {
+	if interrupt == nil || miner.config.DelayLeftOver == nil {
+		return nil
+	}
+	c, ok := miner.engine.(*clique.Clique)
+	if !ok {
+		return nil
+	}
+	delay := c.Delay(miner.chain, header, *miner.config.DelayLeftOver)
+	if delay <= 0 {
+		// Deadline already passed — fire immediately so commitTransactions
+		// returns without doing any work and the chain still advances (guards
+		// against the chain-halt-on-expired-slot case). CAS so a peer-driven
+		// NewHead or a resubmit that landed first wins.
+		interrupt.CompareAndSwap(commitInterruptNone, commitInterruptTimeout)
+		return nil
+	}
+	return time.AfterFunc(delay, func() {
+		interrupt.CompareAndSwap(commitInterruptNone, commitInterruptTimeout)
+	})
 }
 
 // generateWork generates a sealing block based on the given parameters.
@@ -663,15 +782,33 @@ func (miner *Miner) generateWork(ctx context.Context, genParam *generateParams, 
 	work.size += uint64(genParam.withdrawals.Size())
 
 	if !genParam.noTxs {
-		interrupt := new(atomic.Int32)
-		timer := time.AfterFunc(miner.config.Recommit, func() {
-			interrupt.Store(commitInterruptTimeout)
-		})
-		defer timer.Stop()
+		// BBT: deadline-interrupt — when the caller supplies an interrupt (the
+		// clique mining loop, commitWork), pack transactions against it and arm
+		// a slot-deadline timer at header.Time-DelayLeftOver. The real header
+		// (with the clique-adjusted Time) only exists after prepareWork, so the
+		// timer is armed here rather than in commitWork. When no interrupt is
+		// supplied (the payload paths, and the clique loop with the feature
+		// disabled) the behavior is byte-identical to upstream: a fresh local
+		// interrupt armed by a config.Recommit AfterFunc.
+		interrupt := genParam.interrupt
+		if interrupt == nil {
+			interrupt = new(atomic.Int32)
+			timer := time.AfterFunc(miner.config.Recommit, func() {
+				interrupt.Store(commitInterruptTimeout)
+			})
+			defer timer.Stop()
+		} else if stopTimer := miner.scheduleStopTimer(work.header, interrupt); stopTimer != nil {
+			defer stopTimer.Stop()
+		}
 
 		err := miner.fillTransactions(ctx, interrupt, work)
 		if errors.Is(err, errBlockInterruptedByTimeout) {
-			log.Warn("Block building is interrupted", "allowance", common.PrettyDuration(miner.config.Recommit))
+			// Partial block: ship whatever was applied so the block seals on
+			// schedule (mirrors upstream's ship-on-timeout shape). The work env
+			// below carries env.txs/receipts gathered so far into
+			// FinalizeAndAssemble.
+			log.Warn("Block building is interrupted", "number", work.header.Number,
+				"txs", work.tcount, "allowance", common.PrettyDuration(miner.config.Recommit))
 		}
 	}
 	body := types.Body{Transactions: work.txs, Withdrawals: genParam.withdrawals}

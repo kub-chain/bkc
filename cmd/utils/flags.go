@@ -574,6 +574,13 @@ var (
 		Value:    ethconfig.Defaults.Miner.Recommit,
 		Category: flags.MinerCategory,
 	}
+	// BBT: deadline-interrupt — opt-in slot-deadline-bounded block production.
+	MinerDelayLeftOverFlag = &cli.DurationFlag{
+		Name:     "miner.delayleftover",
+		Usage:    "Extra time reserved at the end of the block time slot for Finalize+Seal+broadcast (excludes disk write); transaction packing stops at header.Time-delayleftover. Experimental, opt-in — feature is off unless this flag is set. Recommended starter: 200ms for 1s clique blocks.",
+		Value:    miner.DefaultDelayLeftOver,
+		Category: flags.MinerCategory,
+	}
 	MinerPendingFeeRecipientFlag = &cli.StringFlag{
 		Name:     "miner.pending.feeRecipient",
 		Usage:    "0x prefixed public address for the pending block producer (not used for actual block production)",
@@ -1764,6 +1771,21 @@ func setMiner(ctx *cli.Context, cfg *miner.Config) {
 	}
 	if ctx.IsSet(MinerMaxBlobsFlag.Name) {
 		cfg.MaxBlobsPerBlock = ctx.Int(MinerMaxBlobsFlag.Name)
+	}
+	if ctx.IsSet(MinerDelayLeftOverFlag.Name) {
+		// BBT: deadline-interrupt — reject non-positive values at the input
+		// boundary rather than silently mapping them to "off". A zero or
+		// negative deadline margin is incoherent: a zero margin means the timer
+		// fires at exactly header.Time (too late to be useful) and negative
+		// values are meaningless. The operator should either pass a positive
+		// duration to enable the feature, or omit the flag to keep it disabled.
+		// A non-nil DelayLeftOver is therefore guaranteed positive everywhere.
+		d := ctx.Duration(MinerDelayLeftOverFlag.Name)
+		if d <= 0 {
+			Fatalf("--%s must be a positive duration (got %v); omit the flag to disable the deadline-interrupt feature",
+				MinerDelayLeftOverFlag.Name, d)
+		}
+		cfg.DelayLeftOver = &d
 	}
 }
 

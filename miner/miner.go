@@ -54,7 +54,31 @@ type Config struct {
 	Recommit            time.Duration  // The time interval for miner to re-create mining work.
 	MaxBlobsPerBlock    int            // Maximum number of blobs per block (0 for unset uses protocol default)
 	NewPayloadTimeout   time.Duration  // The maximum time allowance for creating a new payload
+
+	// BBT: deadline-interrupt — DelayLeftOver is the extra time reserved at the
+	// end of the block's time slot for finalizing and committing the block
+	// (Finalize + Seal + broadcast). Writing the block to disk happens after
+	// seal in resultLoop and is excluded — it does not compress this slack.
+	//
+	// Pointer + omitempty so the field can be left absent in TOML/JSON configs
+	// (nil = feature off, experimental opt-in). A non-nil value causes the
+	// clique mining loop to interrupt transaction packing at
+	// header.Time - *DelayLeftOver, shipping whatever has been applied so far so
+	// the block seals on schedule. When non-nil it is guaranteed positive,
+	// validated at flag-parse time in cmd/utils.setMiner.
+	//
+	// Matches bnb-chain/bsc/miner/minerconfig.Config.DelayLeftOver.
+	DelayLeftOver *time.Duration `toml:",omitempty"`
 }
+
+// DefaultDelayLeftOver is the recommended starter value for 1s clique blocks on
+// this fork. Used only as the displayed default for the --miner.delayleftover
+// CLI flag; it is NOT applied automatically when the field is nil — the feature
+// is experimental and opt-in.
+//
+// BBT: deadline-interrupt — tune per node after measuring p99 of
+// FinalizeAndAssemble under load.
+const DefaultDelayLeftOver = 200 * time.Millisecond
 
 // DefaultConfig contains default settings for miner.
 var DefaultConfig = Config{
