@@ -39,6 +39,7 @@ import (
 	"github.com/ethereum/go-ethereum/consensus/clique/hardfork"
 	"github.com/ethereum/go-ethereum/consensus/clique/hardfork/basel"
 	"github.com/ethereum/go-ethereum/consensus/clique/hardfork/lausanne"
+	"github.com/ethereum/go-ethereum/consensus/clique/utils"
 	"github.com/ethereum/go-ethereum/consensus/misc"
 	"github.com/ethereum/go-ethereum/consensus/misc/eip1559"
 	"github.com/ethereum/go-ethereum/core/state"
@@ -545,6 +546,43 @@ func (c *Clique) snapshot(chain consensus.ChainHeaderReader, number uint64, hash
 			checkpoint := chain.GetHeaderByNumber(number)
 			if checkpoint != nil {
 				hash := checkpoint.Hash()
+
+				// PoSA (post-Chaophraya): the validator set + system contracts for the
+				// span starting at `number` are committed in the PREVIOUS block's
+				// extra-data (the span-commitment block), not in this block as a legacy
+				// signer list, laid out the same way apply() reads at span boundaries:
+				//
+				//	extra = vanity || <validators(40B each)> || <3 contract addrs (60B)> || seal
+				//
+				// A snap-synced node never built the snapshot incrementally, so seed it
+				// from that span-commitment block; otherwise the legacy parse below
+				// treats the whole blob as 20-byte signers, yielding a garbage validator
+				// set that makes apply() reject the next block as "unauthorized signer".
+				if number > 0 && c.config.IsChaophraya(checkpoint.Number) {
+					if commit := chain.GetHeaderByNumber(number - 1); commit != nil {
+						validatorBytes, contracts, err := parseSpanExtra(c.config, number, commit.Extra)
+						if err == nil {
+							var validators []common.Address
+							if validators, err = utils.ParseValidators(validatorBytes); err == nil && len(validators) == 0 {
+								err = fmt.Errorf("span-commitment block %d carries no validators", commit.Number)
+							}
+							if err == nil {
+								s := newSnapshot(c.config, c.signatures, number, hash, validators)
+								s.Validators = validators
+								s.SystemContracts = contracts
+								if err := s.store(c.db); err != nil {
+									return nil, err
+								}
+								snap = s
+								log.Info("Stored PoSA checkpoint snapshot to disk", "number", number, "hash", hash, "validators", len(s.Validators))
+								break
+							}
+						}
+						if err != nil {
+							log.Warn("Failed to seed PoSA snapshot, falling back to legacy parse", "number", number, "err", err)
+						}
+					}
+				}
 
 				signers := make([]common.Address, (len(checkpoint.Extra)-extraVanity-extraSeal)/common.AddressLength)
 				for i := 0; i < len(signers); i++ {

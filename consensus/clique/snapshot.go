@@ -19,6 +19,7 @@ package clique
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"math/big"
 	"slices"
@@ -86,6 +87,38 @@ func newSnapshot(config *params.ChainConfig, sigcache *sigLRU, number uint64, ha
 		snap.Signers[signer] = struct{}{}
 	}
 	return snap
+}
+
+// parseSpanExtra splits a span header's Extra into the validator-list bytes and the
+// parsed system-contract set. Layout (mirrors apply()):
+//
+//	extra = vanity || <validators> || <3 contract addrs (60B)> || seal
+//
+// The Basel official-node→super-node move is applied to the returned contracts.
+func parseSpanExtra(config *params.ChainConfig, number uint64, extra []byte) (validatorBytes []byte, sc ctypes.SystemContracts, err error) {
+	if len(extra) < extraVanity+extraSeal+contractBytesLength {
+		return nil, sc, fmt.Errorf("span extra too short: %d", len(extra))
+	}
+	posBytes := extra[extraVanity : len(extra)-extraSeal]
+	validatorBytes = posBytes[:len(posBytes)-contractBytesLength]
+	addressBytes := posBytes[len(posBytes)-contractBytesLength:]
+
+	contracts, err := ParseAddressBytes(addressBytes)
+	if err != nil {
+		return nil, sc, err
+	}
+	if len(contracts) < 3 {
+		return nil, sc, fmt.Errorf("span block %d carries %d contract addresses, want >=3", number, len(contracts))
+	}
+	sc.StakeManager = *contracts[0]
+	sc.SlashManager = *contracts[1]
+	sc.OfficialNode = *contracts[2]
+	// Basel moved the official-node slot to the super-node.
+	if config.IsBasel(new(big.Int).SetUint64(number)) {
+		sc.OfficialNode = common.Address{}
+		sc.SuperNode = *contracts[2]
+	}
+	return validatorBytes, sc, nil
 }
 
 // loadSnapshot loads an existing snapshot from the database.
@@ -254,18 +287,13 @@ func (s *Snapshot) apply(chainConfig *params.ChainConfig, headers []*types.Heade
 
 		// Chaophraya validator set update at span boundaries
 		if isNextBlockPoS(chainConfig, header.Number) && number > 0 && needToUpdateValidatorList(chainConfig, header.Number) {
-			posBytes := header.Extra[extraVanity : len(header.Extra)-extraSeal]
-			if len(posBytes) >= contractBytesLength {
-				validatorBytes := posBytes[:len(posBytes)-contractBytesLength]
-				addressBytes := posBytes[len(posBytes)-contractBytesLength:]
-
+			validatorBytes, contracts, err := parseSpanExtra(s.config, header.Number.Uint64(), header.Extra)
+			if err != nil {
+				log.Error("failed to parse span boundary extra data", "number", number, "err", err)
+			} else {
 				newValArr, err := utils.ParseValidatorsAndPower(validatorBytes)
 				if err != nil {
 					return nil, err
-				}
-				contracts, err := ParseAddressBytes(addressBytes)
-				if err != nil {
-					log.Error("failed to parse contract addresses", "err", err)
 				}
 
 				newVals := make(map[common.Address]struct{}, len(newValArr))
@@ -285,16 +313,7 @@ func (s *Snapshot) apply(chainConfig *params.ChainConfig, headers []*types.Heade
 
 				snap.Signers = newVals
 				snap.Validators = validators
-				snap.SystemContracts.StakeManager = *contracts[0]
-				snap.SystemContracts.SlashManager = *contracts[1]
-				snap.SystemContracts.OfficialNode = *contracts[2]
-
-				if s.config.IsBasel(header.Number) {
-					snap.SystemContracts.OfficialNode = common.Address{}
-					snap.SystemContracts.SuperNode = *contracts[2]
-				}
-			} else {
-				log.Error("span boundary block has too little extra data", "number", number, "len", len(posBytes))
+				snap.SystemContracts = contracts
 			}
 		}
 
