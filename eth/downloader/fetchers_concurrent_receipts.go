@@ -94,9 +94,21 @@ func (q *receiptQueue) request(peer *peerConnection, req *fetchRequest, resCh ch
 // deliver is responsible for taking a generic response packet from the concurrent
 // fetcher, unpacking the receipt data and delivering it to the downloader's queue.
 func (q *receiptQueue) deliver(peer *peerConnection, packet *eth.Response) (int, error) {
-	receipts := *packet.Res.(*eth.ReceiptsRLPResponse)
+	// packet.Res carries the receipts payload, but its concrete type depends on
+	// the negotiated eth protocol version (BKC peers can be on eth/66):
+	//   - eth/69, eth/70 → *eth.ReceiptsRLPResponse
+	//   - eth/66         → *eth.ReceiptsRLPPacket
+	// Both are []rlp.RawValue with identical contents, so the eth/66 form is just
+	// converted to the canonical Response type. A blind type assertion would panic
+	// when syncing from an eth/66 peer, which is why this switch exists.
+	var receipts eth.ReceiptsRLPResponse
+	switch v := packet.Res.(type) {
+	case *eth.ReceiptsRLPResponse: // eth/69, eth/70
+		receipts = *v
+	case *eth.ReceiptsRLPPacket: // eth/66
+		receipts = eth.ReceiptsRLPResponse(*v)
+	}
 	hashes := packet.Meta.([]common.Hash) // {receipt hashes}
-
 	accepted, err := q.queue.DeliverReceipts(peer.id, receipts, hashes)
 	switch {
 	case err == nil && len(receipts) == 0:

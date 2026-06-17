@@ -838,9 +838,20 @@ func handleReceipts66(backend Backend, msg Decoder, peer *Peer) error {
 	if err := msg.Decode(res); err != nil {
 		return fmt.Errorf("Receipts: %w", err)
 	}
+	metadata := func() interface{} {
+		hasher := trie.NewStackTrie(nil)
+		hashes := make([]common.Hash, len(res.ReceiptsRLPPacket))
+		for i, rawEnc := range res.ReceiptsRLPPacket {
+			var receipts types.Receipts
+			if err := rlp.DecodeBytes(rawEnc, &receipts); err == nil {
+				hashes[i] = types.DeriveSha(receipts, hasher)
+			}
+		}
+		return hashes
+	}
 	return peer.dispatchResponse(&Response{
 		id:   res.RequestId,
 		code: ReceiptsMsg,
 		Res:  &res.ReceiptsRLPPacket,
-	}, nil)
+	}, metadata)
 }
