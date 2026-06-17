@@ -328,6 +328,14 @@ func (w *worker) newWorkLoop(recommit time.Duration) {
 			commit(commitInterruptNewHead)
 
 		case head := <-w.chainHeadCh:
+			// Only build sealing work if mining is actually started. Without this
+			// guard a node that is merely syncing/following the chain (no --mine,
+			// no miner_start) would try to seal on every imported block and spam
+			// "Clique: failed to build sealing block" (it isn't the in-turn
+			// validator). Mirrors the isRunning() gate on the recommit timer below.
+			if !w.isRunning() {
+				continue
+			}
 			clearPending(head.Header.Number.Uint64())
 			timestamp = time.Now().Unix()
 			commit(commitInterruptNewHead)
