@@ -68,12 +68,6 @@ const (
 	// this, broadcast/ancestor-walk paths handle catch-up more cheaply.
 	chainSyncMinGap = 16
 
-	// skeletonFeedBatch caps how many headers the chain syncer pulls from the
-	// peer per tick to advance the beacon skeleton head during snap sync. Large
-	// enough to close a backlog over a few ticks, small enough to bound a single
-	// header request.
-	skeletonFeedBatch = 128
-
 	// chainSyncHeaderTimeout caps how long we wait for the head header that
 	// seeds a downloader sync target.
 	chainSyncHeaderTimeout = 5 * time.Second
@@ -654,7 +648,10 @@ func (h *handler) feedSkeletonHead(peer *eth.Peer) {
 	if head == nil {
 		return
 	}
-	headers, err := fetchHeaderRange(peer, head.Number.Uint64()+1, skeletonFeedBatch)
+	// downloader.MaxHeaderFetch is the most a single header request can return,
+	// so a backlog is closed in as few ticks as possible. Steady state pulls only
+	// the ~1 block produced per tick; this ceiling only matters while catching up.
+	headers, err := fetchHeaderRange(peer, head.Number.Uint64()+1, downloader.MaxHeaderFetch)
 	if err != nil {
 		log.Debug("Skeleton head feed: header fetch failed", "peer", peer.ID(), "err", err)
 		return
