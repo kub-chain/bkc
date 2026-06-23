@@ -138,6 +138,9 @@ func (h *ethHandler) handleBlockBroadcast(peer *eth.Peer, block *types.Block, td
 			peer.SetHead(block.Hash(), td)
 		}
 	}
+	// A new block is the CL-less analog of a consensus payload: let the syncer
+	// advance the beacon skeleton head during snap sync.
+	(*handler)(h).chainSync.feedSkeleton()
 	return nil
 }
 
