@@ -179,11 +179,13 @@ func (p *Peer) Head() (common.Hash, *big.Int) {
 	return p.head, td
 }
 
-// SetHead updates the peer's head hash and total difficulty (eth/66 path).
-// Also refreshes the synthesized BlockRange so the catch-up loop sees a
-// current target as the peer mines new blocks.
-func (p *Peer) SetHead(hash common.Hash, td *big.Int) {
+// SetHeadTD updates only the peer's head hash and total difficulty — the
+// fork-choice fields read by Head()/peerWithHighestTD. It does not touch
+// lastRange, so it is safe to call from the eth/69+ status and BlockRangeUpdate
+// paths (which keep the real block number in lastRange) as well as eth/66.
+func (p *Peer) SetHeadTD(hash common.Hash, td *big.Int) {
 	p.headLock.Lock()
+	defer p.headLock.Unlock()
 	p.head = hash
 	if td != nil {
 		if p.td == nil {
@@ -191,13 +193,21 @@ func (p *Peer) SetHead(hash common.Hash, td *big.Int) {
 		}
 		p.td.Set(td)
 	}
-	p.headLock.Unlock()
+}
 
+// SetHead updates the peer's head hash and total difficulty (eth/66 path).
+// TD is the fork-choice authority used by peerWithHighestTD via Head(); it is
+// also mirrored into BlockRange() (LatestBlock left 0 — never derive a block
+// number from TD, as that corrupts gap math). The real head number is resolved
+// on demand via a header fetch.
+func (p *Peer) SetHead(hash common.Hash, td *big.Int) {
+	p.SetHeadTD(hash, td)
 	if td != nil {
 		p.lastRange.Store(&BlockRangeUpdatePacket{
 			EarliestBlock:   0,
-			LatestBlock:     td.Uint64(),
+			LatestBlock:     0,
 			LatestBlockHash: hash,
+			TD:              td,
 		})
 	}
 }
