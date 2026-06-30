@@ -37,8 +37,10 @@ type blockPropagation struct {
 }
 
 // broadcastBlocks is a write loop that drains the per-peer block-propagation
-// queue and sends each block as a NewBlockMsg. Used in CL-less networks where
-// the eth handler is the only thing that pushes mined blocks to peers.
+// and block-announcement queues. Propagations are sent as NewBlockMsg (full
+// block direct-send), announcements as NewBlockHashesMsg (lighter, for peers
+// outside the direct-send fan-out). Used in CL-less networks where the eth
+// handler is the only thing that pushes mined blocks to peers.
 func (p *Peer) broadcastBlocks() {
 	for {
 		select {
@@ -48,24 +50,14 @@ func (p *Peer) broadcastBlocks() {
 				return
 			}
 			p.Log().Trace("Propagated block", "number", prop.block.NumberU64(), "hash", prop.block.Hash())
-		case <-p.term:
-			return
-		}
-	}
-}
 
-// announceBlocks is a write loop that drains the per-peer block-announcement
-// queue and sends NewBlockHashesMsg. Lighter alternative to broadcastBlocks
-// for peers that aren't in the direct-send fan-out.
-func (p *Peer) announceBlocks() {
-	for {
-		select {
 		case block := <-p.queuedBlockAnns:
 			if err := p.SendNewBlockHashes([]common.Hash{block.Hash()}, []uint64{block.NumberU64()}); err != nil {
 				p.Log().Debug("Block announcement failed", "err", err)
 				return
 			}
 			p.Log().Trace("Announced block", "number", block.NumberU64(), "hash", block.Hash())
+
 		case <-p.term:
 			return
 		}

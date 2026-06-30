@@ -138,7 +138,6 @@ func NewPeer(version uint, p *p2p.Peer, rw p2p.MsgReadWriter, txpool TxPool, cha
 	go peer.broadcastTransactions()
 	go peer.announceTransactions()
 	go peer.broadcastBlocks()
-	go peer.announceBlocks()
 	go peer.dispatcher()
 
 	return peer
