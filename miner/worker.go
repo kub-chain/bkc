@@ -807,8 +807,21 @@ func (miner *Miner) generateWork(ctx context.Context, genParam *generateParams, 
 			// schedule (mirrors upstream's ship-on-timeout shape). The work env
 			// below carries env.txs/receipts gathered so far into
 			// FinalizeAndAssemble.
-			log.Warn("Block building is interrupted", "number", work.header.Number,
-				"txs", work.tcount, "allowance", common.PrettyDuration(miner.config.Recommit))
+			if genParam.interrupt != nil && miner.config.DelayLeftOver != nil {
+				// BBT: deadline-interrupt — the slot-deadline timer fired.
+				// Expected, healthy behavior under load (the feature doing its
+				// job), so log at Info, and report the budget actually in
+				// force (DelayLeftOver) plus gas packed so far — not the
+				// unrelated config.Recommit allowance, which would mislead
+				// operators tuning --miner.delayleftover.
+				log.Info("miner/phase commitTransactions interrupted by timeout",
+					"number", work.header.Number, "txs", work.tcount,
+					"gas", work.header.GasUsed,
+					"delayLeftOver", common.PrettyDuration(*miner.config.DelayLeftOver))
+			} else {
+				log.Warn("Block building is interrupted", "number", work.header.Number,
+					"txs", work.tcount, "allowance", common.PrettyDuration(miner.config.Recommit))
+			}
 		}
 	}
 	body := types.Body{Transactions: work.txs, Withdrawals: genParam.withdrawals}
