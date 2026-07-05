@@ -1572,6 +1572,26 @@ func (c *Clique) commitSpan(val common.Address, statedb *state.StateDB, header *
 	return c.contractClient.CommitSpan(val, statedb, header, cx, txs, receipts, receivedTxs, usedGas, mining, validatorBytes)
 }
 
+// Delay returns the remaining time the miner has to apply transactions to the
+// block before it should stop and seal — i.e. the gap between now and the
+// block's intended timestamp, minus the configured leftOver safety margin. A
+// non-positive return value means the deadline has already passed; callers
+// should treat it as "stop immediately".
+//
+// The chain parameter is accepted but unused on clique: the deadline is
+// derivable purely from header.Time and the local wall clock. It is kept in the
+// signature to stay aligned with upstream BSC's Delay() shape so a future
+// BSC-style worker refactor can drop in cleanly without changing the engine
+// API.
+//
+// BBT: deadline-interrupt — engine-side slot deadline used by the miner's
+// scheduleStopTimer; type-asserted at the worker call site rather than added to
+// consensus.Engine, to keep the change clique-scoped.
+func (c *Clique) Delay(chain consensus.ChainHeaderReader, header *types.Header, leftOver time.Duration) time.Duration {
+	_ = chain
+	return time.Until(time.Unix(int64(header.Time), 0)) - leftOver
+}
+
 // IsInturn implements consensus.PoSA, reporting whether the local validator
 // should produce the given header in-turn.
 func (c *Clique) IsInturn(chain consensus.ChainHeaderReader, header *types.Header, signer common.Address) bool {
