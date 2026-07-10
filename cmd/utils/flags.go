@@ -581,6 +581,35 @@ var (
 		Value:    miner.DefaultDelayLeftOver,
 		Category: flags.MinerCategory,
 	}
+	// BBT: phase-metrics — opt-in per-block phase-timing emission to a dedicated
+	// InfluxDB (v1). Feature is off unless the endpoint flag is set.
+	MinerBlockProfileEndpointFlag = &cli.StringFlag{
+		Name:     "miner.blockprofile.influxdb.endpoint",
+		Usage:    "InfluxDB v1 endpoint (e.g. http://localhost:8086) for per-block block-production phase timings; setting this enables the 'by block' profiling writer (opt-in, off by default)",
+		Category: flags.MinerCategory,
+	}
+	MinerBlockProfileDatabaseFlag = &cli.StringFlag{
+		Name:     "miner.blockprofile.influxdb.database",
+		Usage:    "InfluxDB database for per-block phase timings",
+		Value:    "geth_blockprofile",
+		Category: flags.MinerCategory,
+	}
+	MinerBlockProfileUsernameFlag = &cli.StringFlag{
+		Name:     "miner.blockprofile.influxdb.username",
+		Usage:    "InfluxDB username for per-block phase timings (optional)",
+		Category: flags.MinerCategory,
+	}
+	MinerBlockProfilePasswordFlag = &cli.StringFlag{
+		Name:     "miner.blockprofile.influxdb.password",
+		Usage:    "InfluxDB password for per-block phase timings (optional)",
+		Category: flags.MinerCategory,
+	}
+	MinerBlockProfileTagsFlag = &cli.StringFlag{
+		Name:     "miner.blockprofile.influxdb.tags",
+		Usage:    "Comma-separated key=value tags attached to every per-block phase point (e.g. node=val-1,network=mainnet)",
+		Value:    "host=localhost",
+		Category: flags.MinerCategory,
+	}
 	MinerPendingFeeRecipientFlag = &cli.StringFlag{
 		Name:     "miner.pending.feeRecipient",
 		Usage:    "0x prefixed public address for the pending block producer (not used for actual block production)",
@@ -1786,6 +1815,28 @@ func setMiner(ctx *cli.Context, cfg *miner.Config) {
 				MinerDelayLeftOverFlag.Name, d)
 		}
 		cfg.DelayLeftOver = &d
+	}
+	// BBT: phase-metrics — enable the per-block InfluxDB profiler only when an
+	// endpoint is supplied. The remaining flags carry defaults, so a bare
+	// --miner.blockprofile.influxdb.endpoint is enough to turn it on.
+	if endpoint := ctx.String(MinerBlockProfileEndpointFlag.Name); endpoint != "" {
+		bp := &miner.BlockProfileConfig{
+			Endpoint: endpoint,
+			Database: ctx.String(MinerBlockProfileDatabaseFlag.Name),
+			Username: ctx.String(MinerBlockProfileUsernameFlag.Name),
+			Password: ctx.String(MinerBlockProfilePasswordFlag.Name),
+		}
+		if tags := ctx.String(MinerBlockProfileTagsFlag.Name); tags != "" {
+			bp.Tags = make(map[string]string)
+			for _, kv := range strings.Split(tags, ",") {
+				parts := strings.SplitN(kv, "=", 2)
+				if len(parts) != 2 || parts[0] == "" {
+					Fatalf("--%s: invalid tag %q, expected key=value", MinerBlockProfileTagsFlag.Name, kv)
+				}
+				bp.Tags[strings.TrimSpace(parts[0])] = strings.TrimSpace(parts[1])
+			}
+		}
+		cfg.BlockProfile = bp
 	}
 }
 

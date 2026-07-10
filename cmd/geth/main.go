@@ -124,7 +124,12 @@ var (
 		utils.MinerExtraDataFlag,
 		utils.MinerMaxBlobsFlag,
 		utils.MinerRecommitIntervalFlag,
-		utils.MinerDelayLeftOverFlag, // BBT: deadline-interrupt
+		utils.MinerDelayLeftOverFlag,        // BBT: deadline-interrupt
+		utils.MinerBlockProfileEndpointFlag, // BBT: phase-metrics
+		utils.MinerBlockProfileDatabaseFlag, // BBT: phase-metrics
+		utils.MinerBlockProfileUsernameFlag, // BBT: phase-metrics
+		utils.MinerBlockProfilePasswordFlag, // BBT: phase-metrics
+		utils.MinerBlockProfileTagsFlag,     // BBT: phase-metrics
 		utils.MinerPendingFeeRecipientFlag,
 		utils.MinerNewPayloadTimeoutFlag, // deprecated
 		utils.NATFlag,
