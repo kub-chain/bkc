@@ -88,6 +88,24 @@ type task struct {
 	state     *state.StateDB
 	block     *types.Block
 	createdAt time.Time
+	phases    phaseTimings // BBT: phase-metrics — build-side per-phase durations, carried to resultLoop
+}
+
+// phaseTimings captures the wall-clock cost of the build-side block-production
+// phases for a single block, so the whole slot can later be decomposed into a
+// stacked bar (prepare | fill | finalize | seal | insert). The build-side
+// phases (prepare, fill, finalize) are measured inside generateWork; seal and
+// insert are measured in resultLoop where the sealed block lands, and are not
+// carried here. deadlineFired records whether the slot-deadline timer (the
+// --miner.delayleftover feature) cut transaction packing short, i.e. the block
+// hit MECO and shipped partial.
+//
+// BBT: phase-metrics
+type phaseTimings struct {
+	prepare       time.Duration
+	fill          time.Duration
+	finalize      time.Duration
+	deadlineFired bool
 }
 
 // newWorkReq represents a request for new sealing work submitting with relative interrupt notifier.
@@ -147,6 +165,11 @@ type worker struct {
 
 	// WaitGroup for the four goroutines; used by close().
 	wg sync.WaitGroup
+
+	// BBT: phase-metrics — optional per-block phase-timing writer (nil unless
+	// --miner.blockprofile.influxdb.endpoint is set). resultLoop feeds it via a
+	// non-blocking record(); close() tears it down.
+	profiler *blockProfiler
 }
 
 // newWorker creates a worker, subscribes to chain events, and launches the four
@@ -180,6 +203,17 @@ func newWorker(miner *Miner) *worker {
 	if miner.config.DelayLeftOver != nil {
 		log.Info("miner: deadline-bounded block production enabled (recommit cycle disabled)",
 			"delayLeftOver", *miner.config.DelayLeftOver)
+	}
+
+	// BBT: phase-metrics — start the per-block InfluxDB profiler if configured.
+	// A setup failure (bad endpoint) is logged and the feature is left off
+	// rather than aborting node startup — profiling must never gate mining.
+	if miner.config.BlockProfile != nil {
+		if p, err := newBlockProfiler(miner.config.BlockProfile); err != nil {
+			log.Error("miner/blockprofile: disabled (setup failed)", "err", err)
+		} else {
+			w.profiler = p
+		}
 	}
 
 	w.wg.Add(4)
@@ -234,6 +268,9 @@ func (w *worker) close() {
 	w.running.Store(false)
 	close(w.exitCh)
 	w.wg.Wait()
+	// BBT: phase-metrics — drain and stop the profiler after the sealing
+	// goroutines (which feed it) have exited, so no record() races the close.
+	w.profiler.close()
 }
 
 // updateSnapshot saves a snapshot of the latest pre-seal work so that
@@ -484,6 +521,11 @@ func (w *worker) resultLoop() {
 			if block == nil {
 				continue
 			}
+			// BBT: phase-metrics — timestamp the moment the sealed block returns
+			// from the engine, so the seal window (sign + hold until header.Time)
+			// can be measured as recvTime - task.createdAt, separate from the
+			// subsequent InsertChain (DB) time.
+			recvTime := time.Now()
 			// Skip duplicate results caused by resubmitting.
 			if w.miner.chain.HasBlock(block.Hash(), block.NumberU64()) {
 				continue
@@ -536,6 +578,61 @@ func (w *worker) resultLoop() {
 						"number", block.Number(), "txs", len(block.Transactions()),
 						"gas", block.GasUsed(), "writeElapsed", common.PrettyDuration(writeElapsed),
 						"pastHeaderTime", common.PrettyDuration(pastHeaderTime))
+				}
+
+				// BBT: phase-metrics — emit the full per-phase breakdown for this
+				// block. The build-side phases (prepare/fill/finalize) travel on
+				// the task from generateWork; hold, signRel and insert are
+				// derived here. Guarded on exist: without the task there is no
+				// createdAt or build-phase data to attribute, so we skip rather
+				// than emit a skewed bar.
+				if exist {
+					// Split the old single "seal" window (createdAt → sealed
+					// block received) into hold and signRel. We do NOT measure
+					// the wait directly — it happens inside clique.Seal's
+					// goroutine. We RECONSTRUCT it from the clique contract
+					// "sleep until header.Time, then release": the deliberate
+					// wait is the gap from build-done (createdAt) to the slot
+					// boundary (header.Time); the release lands just past
+					// header.Time by the signing + scheduling cost. Hence:
+					//   hold    = header.Time - createdAt   (leftover headroom)
+					//   signRel = recvTime   - header.Time  (sign + scheduling)
+					// Exact for the common case (in-turn, local signer). Extra
+					// in-engine waits the miner can't see — out-of-turn wiggle,
+					// the post-Chaophraya OfficialNode window, slashing waits —
+					// inflate release past header.Time and fall into signRel. A
+					// block built past its own slot has no headroom: hold = 0.
+					headerTime := time.Unix(int64(block.Time()), 0)
+					var hold, signRel time.Duration
+					if t.createdAt.Before(headerTime) {
+						hold = headerTime.Sub(t.createdAt)
+						if signRel = recvTime.Sub(headerTime); signRel < 0 {
+							signRel = 0
+						}
+					} else {
+						signRel = recvTime.Sub(t.createdAt)
+					}
+					slack := -pastHeaderTime // +ve landed early, -ve landed late
+					w.recordBlockPhases(block, t.phases, hold, signRel, writeElapsed, slack)
+
+					// BBT: phase-metrics — per-block point for the "by block"
+					// dashboard (non-blocking; dropped if the writer is behind).
+					if w.profiler != nil {
+						w.profiler.record(phaseSample{
+							number:    block.NumberU64(),
+							blockTime: block.Time(),
+							prepare:   t.phases.prepare,
+							fill:      t.phases.fill,
+							finalize:  t.phases.finalize,
+							hold:      hold,
+							signRel:   signRel,
+							insert:    writeElapsed,
+							slack:     slack,
+							txs:       len(block.Transactions()),
+							gas:       block.GasUsed(),
+							deadline:  t.phases.deadlineFired,
+						})
+					}
 				}
 			}
 
@@ -621,6 +718,7 @@ func (w *worker) commit(result *newPayloadResult, coinbase common.Address) {
 		state:     result.stateDB,
 		block:     result.block,
 		createdAt: time.Now(),
+		phases:    result.phases, // BBT: phase-metrics
 	}:
 	case <-w.exitCh:
 	}
@@ -693,6 +791,7 @@ type newPayloadResult struct {
 	receipts []*types.Receipt       // Receipts collected during construction
 	requests [][]byte               // Consensus layer requests collected during block construction
 	witness  *stateless.Witness     // Witness is an optional stateless proof
+	phases   phaseTimings           // BBT: phase-metrics — per-phase build durations for this block
 }
 
 // generateParams wraps various settings for generating sealing task.
@@ -773,10 +872,18 @@ func (miner *Miner) generateWork(ctx context.Context, genParam *generateParams, 
 			spanEnd(nil)
 		}
 	}()
+	// BBT: phase-metrics — measure each build phase so resultLoop can emit the
+	// per-block stacked-bar breakdown. Cheap wall-clock deltas; measured on
+	// every generateWork call (including the payload/pending paths) but only
+	// emitted for sealed blocks in resultLoop.
+	var phases phaseTimings
+
+	prepareStart := time.Now()
 	work, err := miner.prepareWork(ctx, genParam, witness)
 	if err != nil {
 		return &newPayloadResult{err: err}
 	}
+	phases.prepare = time.Since(prepareStart)
 	defer work.discard()
 
 	// Check withdrawals fit max block size.
@@ -809,8 +916,15 @@ func (miner *Miner) generateWork(ctx context.Context, genParam *generateParams, 
 			defer stopTimer.Stop()
 		}
 
+		fillStart := time.Now()
 		err := miner.fillTransactions(ctx, interrupt, work)
+		phases.fill = time.Since(fillStart)
 		if errors.Is(err, errBlockInterruptedByTimeout) {
+			// BBT: phase-metrics — record that this block hit MECO (the slot
+			// deadline cut packing short) only when the deadline feature drove
+			// it, so the stacked bar can flag partial blocks. A Recommit-timer
+			// timeout on the disabled path is not a MECO event.
+			phases.deadlineFired = genParam.interrupt != nil && miner.config.DelayLeftOver != nil
 			// Partial block: ship whatever was applied so the block seals on
 			// schedule (mirrors upstream's ship-on-timeout shape). The work env
 			// below carries env.txs/receipts gathered so far into
@@ -839,13 +953,16 @@ func (miner *Miner) generateWork(ctx context.Context, genParam *generateParams, 
 		allLogs = append(allLogs, r.Logs...)
 	}
 
+	finalizeStart := time.Now()
 	block, err := miner.engine.FinalizeAndAssemble(ctx, miner.chain, work.header, work.state, &body, work.receipts)
 	if err != nil {
 		return &newPayloadResult{err: err}
 	}
+	phases.finalize = time.Since(finalizeStart)
 	return &newPayloadResult{
 		block:    block,
 		fees:     totalFees(block, work.receipts),
+		phases:   phases,
 		sidecars: work.sidecars,
 		stateDB:  work.state,
 		receipts: work.receipts,

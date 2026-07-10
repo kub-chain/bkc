@@ -69,6 +69,25 @@ type Config struct {
 	//
 	// Matches bnb-chain/bsc/miner/minerconfig.Config.DelayLeftOver.
 	DelayLeftOver *time.Duration `toml:",omitempty"`
+
+	// BBT: phase-metrics — BlockProfile, when non-nil, enables per-block
+	// phase-timing emission to a dedicated InfluxDB (v1) for the "by block"
+	// stacked-bar dashboard. nil = off (default, opt-in). This is separate from
+	// the global --metrics.influxdb push reporter; it writes one point per
+	// sealed block, off the sealing hot path. Enabled by setting
+	// --miner.blockprofile.influxdb.endpoint.
+	BlockProfile *BlockProfileConfig `toml:",omitempty"`
+}
+
+// BlockProfileConfig configures the per-block phase-timing InfluxDB writer.
+//
+// BBT: phase-metrics
+type BlockProfileConfig struct {
+	Endpoint string            // InfluxDB v1 HTTP endpoint, e.g. http://localhost:8086 (required; presence enables the feature)
+	Database string            // target database (default "geth_blockprofile")
+	Username string            // optional basic-auth user
+	Password string            // optional basic-auth password
+	Tags     map[string]string // static tags attached to every point, e.g. {"node":"val-1"}
 }
 
 // DefaultDelayLeftOver is the recommended starter value for 1s clique blocks on
