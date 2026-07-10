@@ -70,7 +70,8 @@ func TestBlockProfilerWritesPoint(t *testing.T) {
 		prepare:   5 * time.Millisecond,
 		fill:      800 * time.Millisecond,
 		finalize:  3 * time.Millisecond,
-		seal:      180 * time.Millisecond,
+		hold:      180 * time.Millisecond,
+		signRel:   2 * time.Millisecond,
 		insert:    4 * time.Millisecond,
 		slack:     8 * time.Millisecond,
 		txs:       12,
@@ -96,7 +97,7 @@ func TestBlockProfilerWritesPoint(t *testing.T) {
 		"txs=12i",
 		"gas=1000000i",
 		"deadline_fired=true",
-		"prepare_ms=", "fill_ms=", "finalize_ms=", "seal_ms=", "insert_ms=", "slack_ms=", "total_ms=",
+		"prepare_ms=", "fill_ms=", "finalize_ms=", "hold_ms=", "signrel_ms=", "insert_ms=", "slack_ms=", "total_ms=",
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("write body missing %q\ngot: %s", want, body)

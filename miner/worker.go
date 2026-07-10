@@ -582,14 +582,38 @@ func (w *worker) resultLoop() {
 
 				// BBT: phase-metrics — emit the full per-phase breakdown for this
 				// block. The build-side phases (prepare/fill/finalize) travel on
-				// the task from generateWork; the seal window (sign + hold) is
-				// recvTime - createdAt, and insert is writeElapsed. Guarded on
-				// exist: without the task there is no createdAt or build-phase
-				// data to attribute, so we skip rather than emit a skewed bar.
+				// the task from generateWork; hold, signRel and insert are
+				// derived here. Guarded on exist: without the task there is no
+				// createdAt or build-phase data to attribute, so we skip rather
+				// than emit a skewed bar.
 				if exist {
-					sealElapsed := recvTime.Sub(t.createdAt) // seal: sign + hold until header.Time
-					slack := -pastHeaderTime                 // +ve landed early, -ve landed late
-					w.recordBlockPhases(block, t.phases, sealElapsed, writeElapsed, slack)
+					// Split the old single "seal" window (createdAt → sealed
+					// block received) into hold and signRel. We do NOT measure
+					// the wait directly — it happens inside clique.Seal's
+					// goroutine. We RECONSTRUCT it from the clique contract
+					// "sleep until header.Time, then release": the deliberate
+					// wait is the gap from build-done (createdAt) to the slot
+					// boundary (header.Time); the release lands just past
+					// header.Time by the signing + scheduling cost. Hence:
+					//   hold    = header.Time - createdAt   (leftover headroom)
+					//   signRel = recvTime   - header.Time  (sign + scheduling)
+					// Exact for the common case (in-turn, local signer). Extra
+					// in-engine waits the miner can't see — out-of-turn wiggle,
+					// the post-Chaophraya OfficialNode window, slashing waits —
+					// inflate release past header.Time and fall into signRel. A
+					// block built past its own slot has no headroom: hold = 0.
+					headerTime := time.Unix(int64(block.Time()), 0)
+					var hold, signRel time.Duration
+					if t.createdAt.Before(headerTime) {
+						hold = headerTime.Sub(t.createdAt)
+						if signRel = recvTime.Sub(headerTime); signRel < 0 {
+							signRel = 0
+						}
+					} else {
+						signRel = recvTime.Sub(t.createdAt)
+					}
+					slack := -pastHeaderTime // +ve landed early, -ve landed late
+					w.recordBlockPhases(block, t.phases, hold, signRel, writeElapsed, slack)
 
 					// BBT: phase-metrics — per-block point for the "by block"
 					// dashboard (non-blocking; dropped if the writer is behind).
@@ -600,7 +624,8 @@ func (w *worker) resultLoop() {
 							prepare:   t.phases.prepare,
 							fill:      t.phases.fill,
 							finalize:  t.phases.finalize,
-							seal:      sealElapsed,
+							hold:      hold,
+							signRel:   signRel,
 							insert:    writeElapsed,
 							slack:     slack,
 							txs:       len(block.Transactions()),

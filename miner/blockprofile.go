@@ -53,7 +53,8 @@ type phaseSample struct {
 	prepare   time.Duration
 	fill      time.Duration
 	finalize  time.Duration
-	seal      time.Duration
+	hold      time.Duration // deliberate wait until header.Time (leftover slot headroom, not work)
+	signRel   time.Duration // sign + release overshoot past header.Time
 	insert    time.Duration
 	slack     time.Duration // header.Time - landing time; +ve early, -ve late
 	txs       int
@@ -176,10 +177,11 @@ func (bp *blockProfiler) write(batch []phaseSample) {
 			"prepare_ms":     ms(s.prepare),
 			"fill_ms":        ms(s.fill),
 			"finalize_ms":    ms(s.finalize),
-			"seal_ms":        ms(s.seal),
+			"hold_ms":        ms(s.hold),
+			"signrel_ms":     ms(s.signRel),
 			"insert_ms":      ms(s.insert),
 			"slack_ms":       ms(s.slack),
-			"total_ms":       ms(s.prepare + s.fill + s.finalize + s.seal + s.insert),
+			"total_ms":       ms(s.prepare + s.fill + s.finalize + s.hold + s.signRel + s.insert),
 			"txs":            int64(s.txs),
 			"gas":            int64(s.gas),
 			"deadline_fired": s.deadline,

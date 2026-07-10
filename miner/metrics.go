@@ -28,7 +28,12 @@ import (
 // These decompose one block's production slot into the phases drawn in the
 // block-production diagram:
 //
-//	b(n-1).timestamp ── prepare ── fill (ends at MECO) ── finalize ── seal(sign+hold) ── insert ──→ b(n).timestamp
+//	b(n-1).timestamp ── prepare ── fill (ends at MECO) ── finalize ── signrel + hold(wait) ── insert ──→ b(n).timestamp
+//
+// The old single "seal" window is split into two: signrel (sign + release
+// overshoot past header.Time) and hold (the deliberate wait until header.Time —
+// the slot's leftover headroom, not work). See recordBlockPhases for how the
+// split is derived miner-side.
 //
 // They are registered on the default registry, so the standard --metrics
 // exporters (InfluxDB push, Prometheus scrape) pick them up automatically with
@@ -50,9 +55,14 @@ var (
 	// phaseFinalizeTimer measures FinalizeAndAssemble: system transactions and
 	// block assembly (the "Sys Tx" segment).
 	phaseFinalizeTimer = metrics.NewRegisteredResettingTimer("miner/phase/finalize", nil)
-	// phaseSealTimer measures the seal window: engine sign plus the hold until
-	// header.Time (task.createdAt → sealed block received in resultLoop).
-	phaseSealTimer = metrics.NewRegisteredResettingTimer("miner/phase/seal", nil)
+	// phaseHoldTimer measures the hold: the deliberate wait until header.Time
+	// (the slot's leftover headroom). Large = healthy slack; approaching zero =
+	// the chain is running hot against the slot. This is idle wait, not work.
+	phaseHoldTimer = metrics.NewRegisteredResettingTimer("miner/phase/hold", nil)
+	// phaseSignRelTimer measures the sign + release overshoot past header.Time
+	// (engine signing plus goroutine/channel scheduling). Small and roughly
+	// constant with a local keystore; grows with a remote/HSM signer.
+	phaseSignRelTimer = metrics.NewRegisteredResettingTimer("miner/phase/signrel", nil)
 	// phaseInsertTimer measures InsertChain: writing the sealed block to disk
 	// (the "DB Insert" segment).
 	phaseInsertTimer = metrics.NewRegisteredResettingTimer("miner/phase/insert", nil)
@@ -71,10 +81,11 @@ var (
 )
 
 // recordBlockPhases feeds one sealed block's phase durations into the aggregate
-// instruments. seal is the sign+hold window (task.createdAt → sealed block
-// received) and insert is the InsertChain (DB write) time; the build-side
-// phases come from the task. slack is header.Time minus the moment the block
-// finished landing (positive = landed early, negative = landed late).
+// instruments. hold is the deliberate wait until header.Time (leftover slot
+// headroom) and signRel is the sign + release overshoot past header.Time;
+// insert is the InsertChain (DB write) time; the build-side phases come from the
+// task. slack is header.Time minus the moment the block finished landing
+// (positive = landed early, negative = landed late).
 //
 // This is the aggregate (Prometheus/InfluxDB interval) layer only. It is
 // deliberately cheap and lock-free — updating a registered metric is a no-op
@@ -83,11 +94,12 @@ var (
 // reporters cannot represent, is emitted separately.
 //
 // BBT: phase-metrics
-func (w *worker) recordBlockPhases(block *types.Block, p phaseTimings, seal, insert, slack time.Duration) {
+func (w *worker) recordBlockPhases(block *types.Block, p phaseTimings, hold, signRel, insert, slack time.Duration) {
 	phasePrepareTimer.Update(p.prepare)
 	phaseFillTimer.Update(p.fill)
 	phaseFinalizeTimer.Update(p.finalize)
-	phaseSealTimer.Update(seal)
+	phaseHoldTimer.Update(hold)
+	phaseSignRelTimer.Update(signRel)
 	phaseInsertTimer.Update(insert)
 	if p.deadlineFired {
 		deadlineFiredMeter.Mark(1)
