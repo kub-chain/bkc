@@ -60,6 +60,12 @@ type phaseSample struct {
 	txs       int
 	gas       uint64
 	deadline  bool // slot-deadline (MECO) cut tx packing short → partial block
+
+	// BBT: cross-node handoff — raw timings that expose slot time lost to the peer
+	// handoff (invisible in the phase view because clique clamps header.Time up to
+	// wall-clock and zeroes hold when the node is behind schedule).
+	parentArrival time.Duration // parent.ReceivedAt - parent.Time: gossip + propagation latency of the peer's parent block
+	parentImport  time.Duration // validate+insert time we spent on the peer's parent block (0 = self-sealed parent, no handoff)
 }
 
 // blockProfiler writes one InfluxDB point per sealed block on its own goroutine.
@@ -185,6 +191,10 @@ func (bp *blockProfiler) write(batch []phaseSample) {
 			"txs":            int64(s.txs),
 			"gas":            int64(s.gas),
 			"deadline_fired": s.deadline,
+
+			// BBT: cross-node handoff — raw timings, see phaseSample comments.
+			"parent_arrival_ms": ms(s.parentArrival),
+			"parent_import_ms":  ms(s.parentImport),
 		}
 		// Timestamp = block time (1s-spaced, strictly increasing on clique) so
 		// each block is a distinct, evenly-spaced point — the natural x-axis for

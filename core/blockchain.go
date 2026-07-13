@@ -352,6 +352,12 @@ type BlockChain struct {
 	receiptsCache *lru.Cache[common.Hash, []*types.Receipt] // Receipts cache with all fields derived
 	blockCache    *lru.Cache[common.Hash, *types.Block]
 
+	// BBT: import-timing — for each peer-imported block, its p2p arrival wall-clock and
+	// validate+insert duration. Only insertChain (peer/downloader path) populates this;
+	// self-sealed blocks bypass it. The miner reads a parent's entry when sealing the
+	// child to split the child's hold into genuine idle vs cross-node handoff wait.
+	importTimingCache *lru.Cache[common.Hash, importTiming]
+
 	txLookupLock  sync.RWMutex
 	txLookupCache *lru.Cache[common.Hash, txLookup]
 
@@ -412,6 +418,7 @@ func NewBlockChain(db ethdb.Database, genesis *Genesis, engine consensus.Engine,
 		bodyRLPCache:       lru.NewCache[common.Hash, rlp.RawValue](bodyCacheLimit),
 		receiptsCache:      lru.NewCache[common.Hash, []*types.Receipt](receiptsCacheLimit),
 		blockCache:         lru.NewCache[common.Hash, *types.Block](blockCacheLimit),
+		importTimingCache:  lru.NewCache[common.Hash, importTiming](blockCacheLimit),
 		txLookupCache:      lru.NewCache[common.Hash, txLookup](txLookupCacheLimit),
 		engine:             engine,
 		logger:             cfg.VmConfig.Tracer,
@@ -2019,6 +2026,11 @@ func (bc *BlockChain) insertChain(ctx context.Context, chain types.Blocks, setHe
 		if err != nil {
 			return nil, it.index, err
 		}
+		// BBT: import-timing — this is the peer/downloader import path, so record the
+		// validate+insert cost and the block's p2p arrival wall-clock keyed by hash.
+		// The miner reads this for the parent when sealing the child (parent_import_ms
+		// and parent_arrival_ms). ReceivedAt is zero for locally injected blocks.
+		bc.importTimingCache.Add(block.Hash(), importTiming{arrival: block.ReceivedAt, importMs: time.Since(start)})
 		res.stats.reportMetrics()
 
 		// Log slow block only if a single block is inserted (usually after the
@@ -2078,6 +2090,25 @@ func (bc *BlockChain) insertChain(ctx context.Context, chain types.Blocks, setHe
 
 	stats.ignored += it.remaining()
 	return witness, it.index, err
+}
+
+// importTiming captures, for a peer-imported block, when it first arrived over p2p
+// and how long its validate+insert took. Used by the miner to attribute the child
+// block's hold to genuine idle vs cross-node handoff latency. See importTimingCache.
+type importTiming struct {
+	arrival  time.Time     // block.ReceivedAt — true p2p recv wall-clock (zero if locally injected)
+	importMs time.Duration // validate+execute+write duration in insertChain
+}
+
+// ImportTiming returns when block `hash` arrived over p2p and how long it took to
+// validate+insert, for peer-imported blocks. ok=false for self-sealed or evicted
+// blocks (a self-sealed parent means there was no handoff, so no wait to attribute).
+func (bc *BlockChain) ImportTiming(hash common.Hash) (arrival time.Time, importDur time.Duration, ok bool) {
+	t, ok := bc.importTimingCache.Get(hash)
+	if !ok {
+		return time.Time{}, 0, false
+	}
+	return t.arrival, t.importMs, true
 }
 
 // blockProcessingResult is a summary of block processing

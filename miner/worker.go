@@ -640,24 +640,43 @@ func (w *worker) resultLoop() {
 				signRel = recvTime.Sub(task.createdAt)
 			}
 			slack := -pastHeaderTime // +ve landed early, -ve landed late
+
+			// BBT: cross-node handoff — raw timings of the handoff from the peer's
+			// parent block to this block's build:
+			//   parentArrival = parent.ReceivedAt - parent.Time: gossip+propagation
+			//                   latency of the peer's parent block.
+			//   parentImport  = time this node spent validating+inserting the peer's
+			//                   parent block. Both zero when we sealed the parent
+			//                   ourselves (no handoff).
+			var parentArrival, parentImport time.Duration
+			if parent := w.miner.chain.GetHeaderByHash(block.ParentHash()); parent != nil {
+				if arrival, importDur, ok := w.miner.chain.ImportTiming(block.ParentHash()); ok {
+					if !arrival.IsZero() {
+						parentArrival = arrival.Sub(time.Unix(int64(parent.Time), 0))
+					}
+					parentImport = importDur
+				}
+			}
 			w.recordBlockPhases(block, task.phases, hold, signRel, writeElapsed, slack)
 
 			// BBT: phase-metrics — per-block point for the "by block"
 			// dashboard (non-blocking; dropped if the writer is behind).
 			if w.profiler != nil {
 				w.profiler.record(phaseSample{
-					number:    block.NumberU64(),
-					blockTime: block.Time(),
-					prepare:   task.phases.prepare,
-					fill:      task.phases.fill,
-					finalize:  task.phases.finalize,
-					hold:      hold,
-					signRel:   signRel,
-					insert:    writeElapsed,
-					slack:     slack,
-					txs:       len(block.Transactions()),
-					gas:       block.GasUsed(),
-					deadline:  task.phases.deadlineFired,
+					number:        block.NumberU64(),
+					blockTime:     block.Time(),
+					prepare:       task.phases.prepare,
+					fill:          task.phases.fill,
+					finalize:      task.phases.finalize,
+					hold:          hold,
+					signRel:       signRel,
+					insert:        writeElapsed,
+					slack:         slack,
+					txs:           len(block.Transactions()),
+					gas:           block.GasUsed(),
+					deadline:      task.phases.deadlineFired,
+					parentArrival: parentArrival,
+					parentImport:  parentImport,
 				})
 			}
 
