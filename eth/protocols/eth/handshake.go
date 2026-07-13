@@ -55,6 +55,10 @@ func (p *Peer) Handshake(networkID uint64, chain chainReader, rangeMsg BlockRang
 		return p.handshake66(networkID, genesis.Hash(), forkID, forkFilter, rangeMsg, chain)
 	}
 
+	// TD is the fork-choice authority on clique/PoSA chains; advertise it for
+	// the announced head so peers can rank us by chain weight (see bestPeer).
+	td := chain.GetTd(rangeMsg.LatestBlockHash, rangeMsg.LatestBlock)
+
 	errc := make(chan error, 2)
 	go func() {
 		pkt := &StatusPacket{
@@ -65,6 +69,7 @@ func (p *Peer) Handshake(networkID uint64, chain chainReader, rangeMsg BlockRang
 			EarliestBlock:   rangeMsg.EarliestBlock,
 			LatestBlock:     rangeMsg.LatestBlock,
 			LatestBlockHash: rangeMsg.LatestBlockHash,
+			TD:              td,
 		}
 		errc <- p2p.Send(p.rw, StatusMsg, pkt)
 	}()
@@ -124,16 +129,20 @@ func (p *Peer) readStatus(networkID uint64, status *StatusPacket, genesis common
 	if err := forkFilter(status.ForkID); err != nil {
 		return fmt.Errorf("%w: %v", errForkIDRejected, err)
 	}
-	// Handle initial block range.
+	// Handle initial block range. TD rides along as the fork-choice weight.
 	initRange := &BlockRangeUpdatePacket{
 		EarliestBlock:   status.EarliestBlock,
 		LatestBlock:     status.LatestBlock,
 		LatestBlockHash: status.LatestBlockHash,
+		TD:              status.TD,
 	}
 	if err := initRange.Validate(); err != nil {
 		return fmt.Errorf("%w: %v", errInvalidBlockRange, err)
 	}
 	p.lastRange.Store(initRange)
+	// Mirror head + TD into the fork-choice fields so Head()/peerWithHighestTD
+	// see eth/69+ peers uniformly with eth/66 peers.
+	p.SetHeadTD(status.LatestBlockHash, status.TD)
 	return nil
 }
 
@@ -161,16 +170,18 @@ func (p *Peer) readStatus66(networkID uint64, status *StatusPacket66, genesis co
 		return fmt.Errorf("too large total difficulty: bitlen %d", status.TD.BitLen())
 	}
 	p.head, p.td = status.Head, status.TD
-	// Synthesize a BlockRangeUpdatePacket so the rest of the eth handler
-	// (peersWithoutBlock, catch-up loop) treats this peer uniformly. We
-	// don't know the head's number yet, so set LatestBlock to TD as a
-	// proxy — for clique chains TD ≈ block number.
+	// Synthesize a BlockRangeUpdatePacket so code that reads BlockRange()
+	// (admin RPC, bestPeer) treats this peer uniformly. eth/66 status carries
+	// only TD + head hash, not the head's number, so LatestBlock is left 0
+	// (unknown) — never fake a block number from TD. TD is the fork-choice
+	// authority used by bestPeer; the real head number is resolved on demand
+	// via a header fetch.
 	if status.TD != nil {
-		latest := status.TD.Uint64()
 		p.lastRange.Store(&BlockRangeUpdatePacket{
 			EarliestBlock:   0,
-			LatestBlock:     latest,
+			LatestBlock:     0,
 			LatestBlockHash: status.Head,
+			TD:              status.TD,
 		})
 	}
 	return nil
@@ -241,6 +252,9 @@ func (p *BlockRangeUpdatePacket) Validate() error {
 	}
 	if p.LatestBlockHash == (common.Hash{}) {
 		return errors.New("zero latest hash")
+	}
+	if p.TD != nil && p.TD.BitLen() > 100 {
+		return fmt.Errorf("too large total difficulty: bitlen %d", p.TD.BitLen())
 	}
 	return nil
 }

@@ -18,9 +18,11 @@ package eth
 
 import (
 	"errors"
+	"math/big"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/txpool"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/eth/downloader"
@@ -30,11 +32,6 @@ import (
 )
 
 const (
-	// chainSyncMinGap is the minimum number of blocks the best peer must be
-	// ahead of the local chain before we hand the gap to the downloader. Below
-	// this, broadcast/ancestor-walk paths handle catch-up more cheaply.
-	chainSyncMinGap = 16
-
 	// chainSyncHeaderTimeout caps how long we wait for the header(s) that seed or
 	// advance a downloader sync target.
 	chainSyncHeaderTimeout = 5 * time.Second
@@ -130,46 +127,53 @@ func (cs *chainSyncer) loop() {
 	}
 }
 
-// bestPeer returns the connected peer reporting the highest block head, along
-// with that head's number and hash. Returns a nil peer if no peer has announced
-// a usable BlockRange yet.
-func (cs *chainSyncer) bestPeer() (best *eth.Peer, bestNum uint64, bestHash common.Hash) {
-	for _, p := range cs.handler.peers.all() {
-		r := p.BlockRange()
-		if r == nil {
-			continue
-		}
-		if r.LatestBlock > bestNum {
-			best = p.Peer
-			bestNum = r.LatestBlock
-			bestHash = r.LatestBlockHash
-		}
+// ourTD returns the total difficulty of the local chain head — the fork-choice
+// weight compared against peers in startSync.
+//
+// The frontier head depends on whether snap sync has finished, mirroring BKC
+// bkc/main eth/sync.go modeAndLocalHead(). bkc/main gates on the runtime
+// h.snapSync.Load() flag; this geth version has no such flag, so we use
+// modeAndLocalHead's other signal: the persisted last pivot. While snap sync is
+// unfinished the full head sits below the pivot (state isn't built to the head
+// yet), so CurrentBlock < LastPivotNumber means the snap head is the meaningful
+// frontier; once snap completes the full head reaches/passes the pivot and we use
+// it. This also covers a rewind below the pivot (re-enable snap), exactly like
+// bkc/main's second branch.
+func (cs *chainSyncer) ourTD() *big.Int {
+	h := cs.handler
+
+	head := h.chain.CurrentBlock()
+	if pivot := rawdb.ReadLastPivotNumber(h.database); pivot != nil && head.Number.Uint64() < *pivot {
+		head = h.chain.CurrentSnapBlock()
 	}
-	return best, bestNum, bestHash
+	if td := h.chain.GetTd(head.Hash(), head.Number.Uint64()); td != nil {
+		return td
+	}
+	return new(big.Int)
 }
 
-// startSync begins a new sync when the best peer is far enough ahead, or flips
-// the synced flag if we're already effectively caught up.
+// startSync starts a sync toward the peer on the heaviest chain (highest TD), or
+// flips the synced flag if no peer outweighs us.
+//
+// TD is the fork-choice authority, matching pre-merge geth: we sync only when the
+// best peer's TD strictly exceeds the local head's TD. Small live gaps are filled
+// by the BlockFetcher (NewBlock gossip), so for a 1-2 block lag local TD has
+// usually already caught up by the time this runs.
 //
 // Self-guarding: no-op while a sync is already running, so it is safe to call on
-// any startTrigger or force tick.
-//
-// "Best" is the peer with the highest LatestBlock in its BlockRange. For eth/66
-// peers the BlockRange is synthesised in handleBlockBroadcast from the TD field
-// of incoming NewBlock messages; for eth/69+ peers it is pushed directly via
-// BlockRangeUpdateMsg.
+// any startTrigger / feedTrigger wakeup.
 func (cs *chainSyncer) startSync() {
 	h := cs.handler
 	if h.downloader.Synchronising() {
 		return // a cycle is already running
 	}
-	best, bestNum, bestHash := cs.bestPeer()
+	best := h.peers.peerWithHighestTD()
 	if best == nil {
 		return
 	}
-	local := h.chain.CurrentBlock().Number.Uint64()
-	if bestNum < local+chainSyncMinGap {
-		// We're effectively caught up with the network. Flip the synced flag
+	bestHash, bestTd := best.Head()
+	if bestTd.Cmp(cs.ourTD()) <= 0 {
+		// Not heavier than us: we're effectively caught up. Flip the synced flag
 		// so the node accepts inbound transaction broadcasts and announcements.
 		// (The downloader.success callback fires only at the end of a real
 		// BeaconSync cycle; nodes that boot already in sync would otherwise
@@ -178,12 +182,14 @@ func (cs *chainSyncer) startSync() {
 		return
 	}
 
+	// Peer is on a heavier chain. Fetch its head header (the BeaconSync target,
+	// and the only way to learn an eth/66 peer's head number).
 	header, err := fetchHeadHeader(best, bestHash)
 	if err != nil {
 		log.Debug("Chain syncer: head header fetch failed", "peer", best.ID(), "err", err)
 		return
 	}
-	log.Info("Initiating chain sync", "peer", best.ID(), "from", local, "to", bestNum)
+	log.Info("Initiating chain sync", "peer", best.ID(), "to", header.Number, "td", bestTd)
 	if err := h.downloader.BeaconSync(header, nil); err != nil {
 		log.Debug("Chain syncer: BeaconSync trigger failed", "err", err)
 	}
@@ -209,7 +215,7 @@ func (cs *chainSyncer) feedSkeletonHead() {
 	if !d.Synchronising() || d.ConfigSyncMode() != ethconfig.SnapSync {
 		return
 	}
-	best, _, _ := cs.bestPeer()
+	best := cs.handler.peers.peerWithHighestTD()
 	if best == nil {
 		return
 	}

@@ -105,6 +105,13 @@ type StatusPacket struct {
 	EarliestBlock   uint64
 	LatestBlock     uint64
 	LatestBlockHash common.Hash
+
+	// TD is the total difficulty of LatestBlockHash. Re-added for clique/PoSA
+	// private networks that use TD as the fork-choice authority (mainline
+	// post-merge eth/69+ dropped it). Required on the wire — every node on the
+	// network runs this build; interop with vanilla geth eth/70 is intentionally
+	// not supported. A nil value encodes as zero.
+	TD *big.Int
 }
 
 // StatusPacket66 is the legacy eth/66 status packet with TD + Head fields.
@@ -339,6 +346,11 @@ type BlockRangeUpdatePacket struct {
 	EarliestBlock   uint64
 	LatestBlock     uint64
 	LatestBlockHash common.Hash
+
+	// TD is the total difficulty of LatestBlockHash, carried so eth/69+ peers
+	// keep a current fork-choice weight as the head advances (clique/PoSA).
+	// Required on the wire; a nil value encodes as zero.
+	TD *big.Int
 }
 
 // NewBlockHashesPacket is the network packet for the block announcements.

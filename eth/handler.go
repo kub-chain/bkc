@@ -22,6 +22,7 @@ import (
 	"errors"
 	"maps"
 	"math"
+	"math/big"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -489,11 +490,19 @@ func (h *handler) BroadcastBlock(block *types.Block, propagate bool) {
 	peers := h.peers.peersWithoutBlock(hash)
 
 	if propagate {
-		// PoSA fork-choice is snapshot-based; TD is wire-format only and
-		// the receiver does not use it. Geth post-merge no longer tracks TD.
+		// TD is the fork-choice authority on these CL-less PoSA chains, so send it
+		// with the block: receivers update peerWithHighestTD from it. The block is
+		// not imported yet, so compute its TD from the parent
+		parentTD := h.chain.GetTd(block.ParentHash(), block.NumberU64()-1)
+		if parentTD == nil {
+			log.Error("Propagating dangling block", "number", block.NumberU64(), "hash", hash)
+			return
+		}
+		td := new(big.Int).Add(parentTD, block.Difficulty())
+
 		transfer := peers[:int(math.Sqrt(float64(len(peers))))]
 		for _, peer := range transfer {
-			peer.AsyncSendNewBlock(block, nil)
+			peer.AsyncSendNewBlock(block, td)
 		}
 		log.Trace("Propagated block", "hash", hash, "recipients", len(transfer), "duration", common.PrettyDuration(time.Since(block.ReceivedAt)))
 		return
@@ -734,6 +743,8 @@ func (st *blockRangeState) update(chain *core.BlockChain, latest *types.Header) 
 		EarliestBlock:   min(latest.Number.Uint64(), earliest),
 		LatestBlock:     latest.Number.Uint64(),
 		LatestBlockHash: latest.Hash(),
+		// TD is the fork-choice authority advertised to peers (clique/PoSA).
+		TD: chain.GetTd(latest.Hash(), latest.Number.Uint64()),
 	})
 }
 
