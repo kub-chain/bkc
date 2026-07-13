@@ -17,9 +17,27 @@
 package eth
 
 import (
+	"errors"
+	"time"
+
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/txpool"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/eth/downloader"
+	"github.com/ethereum/go-ethereum/eth/ethconfig"
 	"github.com/ethereum/go-ethereum/eth/protocols/eth"
+	"github.com/ethereum/go-ethereum/log"
+)
+
+const (
+	// chainSyncMinGap is the minimum number of blocks the best peer must be
+	// ahead of the local chain before we hand the gap to the downloader. Below
+	// this, broadcast/ancestor-walk paths handle catch-up more cheaply.
+	chainSyncMinGap = 16
+
+	// chainSyncHeaderTimeout caps how long we wait for the header(s) that seed or
+	// advance a downloader sync target.
+	chainSyncHeaderTimeout = 5 * time.Second
 )
 
 // syncTransactions starts sending all currently pending transactions to the given peer.
@@ -35,4 +53,243 @@ func (h *handler) syncTransactions(p *eth.Peer) {
 		return
 	}
 	p.AsyncSendPooledTransactionHashes(hashes)
+}
+
+// chainSyncer coordinates beacon sync on PoSA chains where there is no consensus
+// layer to push forkchoice updates. It substitutes for the CL: it picks the peer
+// with the highest reported head and feeds it to the downloader as a sync target,
+// and while a snap sync runs it keeps the beacon skeleton head tracking the
+// network tip so the downloader can advance the pivot in place.
+//
+// It is event-driven via two channels:
+//
+//   - startTrigger: a peer connected; start a sync if we're behind (notifyStart)
+//   - feedTrigger:  a new block arrived, i.e. the network advanced; feed a running
+//     snap sync and, if idle, start one / mark us caught up (notifyFeed)
+//
+// The actual work runs in loop()'s goroutine, never in the caller's: external
+// events fire in per-peer read-loop goroutines, and a blocking peer request from
+// a peer's own read loop would self-deadlock. So the handlers only signal;
+// loop() acts.
+type chainSyncer struct {
+	handler      *handler
+	startTrigger chan struct{} // peer connect -> maybe start a sync
+	feedTrigger  chan struct{} // block broadcast -> feed skeleton head / maybe start
+}
+
+// newChainSyncer creates a chainSyncer.
+func newChainSyncer(h *handler) *chainSyncer {
+	return &chainSyncer{
+		handler:      h,
+		startTrigger: make(chan struct{}, 1),
+		feedTrigger:  make(chan struct{}, 1),
+	}
+}
+
+// start wakes the syncer to consider starting a sync. Called on peer connect.
+// Non-blocking and coalesced: one pending wakeup is enough.
+func (cs *chainSyncer) start() {
+	select {
+	case cs.startTrigger <- struct{}{}:
+	default:
+	}
+}
+
+// feedSkeleton wakes the syncer to advance the beacon skeleton head during snap
+// sync. Called on block broadcast. Non-blocking and coalesced.
+func (cs *chainSyncer) feedSkeleton() {
+	select {
+	case cs.feedTrigger <- struct{}{}:
+	default:
+	}
+}
+
+// loop runs in its own goroutine, fully event-driven. startSync runs after every
+// wakeup (both a peer connecting and a new block can mean we should start a
+// sync), so it lives in the loop body rather than a single channel case.
+// feedDuringSync runs only on a new block. Both are self-guarding (startSync
+// no-ops while a sync is running; feedDuringSync no-ops unless a snap sync is
+// running), so calling them in any state is safe.
+func (cs *chainSyncer) loop() {
+	defer cs.handler.wg.Done()
+
+	for {
+		select {
+		case <-cs.startTrigger:
+			// Peer connected — just a wakeup; startSync below handles it.
+
+		case <-cs.feedTrigger:
+			// New block (network advanced): feed a running snap sync so the pivot
+			// stays fresh. If we're idle, startSync below will catch us up.
+			cs.feedSkeletonHead()
+
+		case <-cs.handler.quitSync:
+			return
+		}
+		cs.startSync()
+	}
+}
+
+// bestPeer returns the connected peer reporting the highest block head, along
+// with that head's number and hash. Returns a nil peer if no peer has announced
+// a usable BlockRange yet.
+func (cs *chainSyncer) bestPeer() (best *eth.Peer, bestNum uint64, bestHash common.Hash) {
+	for _, p := range cs.handler.peers.all() {
+		r := p.BlockRange()
+		if r == nil {
+			continue
+		}
+		if r.LatestBlock > bestNum {
+			best = p.Peer
+			bestNum = r.LatestBlock
+			bestHash = r.LatestBlockHash
+		}
+	}
+	return best, bestNum, bestHash
+}
+
+// startSync begins a new sync when the best peer is far enough ahead, or flips
+// the synced flag if we're already effectively caught up.
+//
+// Self-guarding: no-op while a sync is already running, so it is safe to call on
+// any startTrigger or force tick.
+//
+// "Best" is the peer with the highest LatestBlock in its BlockRange. For eth/66
+// peers the BlockRange is synthesised in handleBlockBroadcast from the TD field
+// of incoming NewBlock messages; for eth/69+ peers it is pushed directly via
+// BlockRangeUpdateMsg.
+func (cs *chainSyncer) startSync() {
+	h := cs.handler
+	if h.downloader.Synchronising() {
+		return // a cycle is already running
+	}
+	best, bestNum, bestHash := cs.bestPeer()
+	if best == nil {
+		return
+	}
+	local := h.chain.CurrentBlock().Number.Uint64()
+	if bestNum < local+chainSyncMinGap {
+		// We're effectively caught up with the network. Flip the synced flag
+		// so the node accepts inbound transaction broadcasts and announcements.
+		// (The downloader.success callback fires only at the end of a real
+		// BeaconSync cycle; nodes that boot already in sync would otherwise
+		// never reach that path.)
+		h.enableSyncedFeatures()
+		return
+	}
+
+	header, err := fetchHeadHeader(best, bestHash)
+	if err != nil {
+		log.Debug("Chain syncer: head header fetch failed", "peer", best.ID(), "err", err)
+		return
+	}
+	log.Info("Initiating chain sync", "peer", best.ID(), "from", local, "to", bestNum)
+	if err := h.downloader.BeaconSync(header, nil); err != nil {
+		log.Debug("Chain syncer: BeaconSync trigger failed", "err", err)
+	}
+}
+
+// feedSkeletonHead keeps the beacon skeleton head tracking the network tip
+// during snap sync. It pulls the headers immediately above the current skeleton
+// head from the peer (by number) and extends the skeleton with them one block at
+// a time. Advancing the skeleton head is what lets the downloader move the snap
+// pivot forward in place (fetchHeaders), keeping the pivot's state root inside
+// peers' ~128 block snapshot window; without it the pivot freezes, its root is
+// garbage collected, and state sync silently stalls.
+//
+// This mirrors legacy snap sync, which advanced the pivot by polling the peer
+// for headers above it. Pulling by number makes it gap-tolerant: a dropped
+// gossip message cannot permanently freeze the head, the next wakeup simply
+// fetches whatever is still missing.
+//
+// Self-guarding: no-op unless a snap sync is actually running, so it is safe to
+// call on any feedTrigger.
+func (cs *chainSyncer) feedSkeletonHead() {
+	d := cs.handler.downloader
+	if !d.Synchronising() || d.ConfigSyncMode() != ethconfig.SnapSync {
+		return
+	}
+	best, _, _ := cs.bestPeer()
+	if best == nil {
+		return
+	}
+	head := d.SkeletonHead()
+	if head == nil {
+		return
+	}
+	// downloader.MaxHeaderFetch is the most a single header request can return,
+	// so a backlog is closed in as few wakeups as possible. Steady state pulls
+	// only the ~1 block produced per tick; this ceiling only matters while
+	// catching up.
+	headers, err := fetchHeaderRange(best, head.Number.Uint64()+1, downloader.MaxHeaderFetch)
+	if err != nil {
+		log.Debug("Skeleton head feed: header fetch failed", "peer", best.ID(), "err", err)
+		return
+	}
+	for _, header := range headers {
+		if err := d.BeaconExtend(header); err != nil {
+			// A gap or fork stops the contiguous extend; the next wakeup retries
+			// from the (possibly advanced) skeleton head.
+			log.Debug("Skeleton head feed: extend stopped", "number", header.Number, "err", err)
+			return
+		}
+	}
+}
+
+// fetchHeadHeader pulls a single header from the peer by hash, used to
+// resolve a peer-announced head into the *types.Header that BeaconSync
+// requires as its target.
+func fetchHeadHeader(peer *eth.Peer, hash common.Hash) (*types.Header, error) {
+	sink := make(chan *eth.Response, 1)
+	req, err := peer.RequestOneHeader(hash, sink)
+	if err != nil {
+		return nil, err
+	}
+	defer req.Close()
+
+	timer := time.NewTimer(chainSyncHeaderTimeout)
+	defer timer.Stop()
+
+	select {
+	case res := <-sink:
+		if res == nil {
+			return nil, errors.New("nil response")
+		}
+		headers := *res.Res.(*eth.BlockHeadersRequest)
+		if len(headers) != 1 || headers[0].Hash() != hash {
+			res.Done <- errors.New("head header mismatch")
+			return nil, errors.New("head header mismatch")
+		}
+		res.Done <- nil
+		return headers[0], nil
+	case <-timer.C:
+		return nil, errors.New("head header request timed out")
+	}
+}
+
+// fetchHeaderRange pulls up to amount contiguous headers from the peer starting
+// at the given block number, ascending. Used to advance the beacon skeleton head
+// during snap sync.
+func fetchHeaderRange(peer *eth.Peer, from uint64, amount int) ([]*types.Header, error) {
+	sink := make(chan *eth.Response, 1)
+	req, err := peer.RequestHeadersByNumber(from, amount, 0, false, sink)
+	if err != nil {
+		return nil, err
+	}
+	defer req.Close()
+
+	timer := time.NewTimer(chainSyncHeaderTimeout)
+	defer timer.Stop()
+
+	select {
+	case res := <-sink:
+		if res == nil {
+			return nil, errors.New("nil response")
+		}
+		headers := *res.Res.(*eth.BlockHeadersRequest)
+		res.Done <- nil
+		return headers, nil
+	case <-timer.C:
+		return nil, errors.New("header range request timed out")
+	}
 }
