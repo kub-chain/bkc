@@ -1506,10 +1506,20 @@ func (bc *BlockChain) InsertReceiptChain(blockChain types.Blocks, receiptChain [
 		if err := bc.db.SyncAncient(); err != nil {
 			return 0, err
 		}
-		// Write hash to number mappings
+		// Write hash to number mappings, and the running total difficulty. Snap
+		// sync delivers blocks via this path (not writeBlockWithState), so TD must
+		// be persisted here or the chain head would have no TD once sync finishes,
+		// breaking TD-based fork choice (ourTD/peerWithHighestTD). Blocks arrive
+		// canonical and ascending, so the parent TD is always available: genesis
+		// for block 1, or the block we just wrote.
 		batch := bc.db.NewBatch()
+		ptd := bc.GetTd(blockChain[0].ParentHash(), blockChain[0].NumberU64()-1)
 		for _, block := range blockChain {
 			rawdb.WriteHeaderNumber(batch, block.Hash(), block.NumberU64())
+			if ptd != nil {
+				ptd = new(big.Int).Add(ptd, block.Difficulty())
+				rawdb.WriteTd(batch, block.Hash(), block.NumberU64(), ptd)
+			}
 		}
 		if err := batch.Write(); err != nil {
 			return 0, err
@@ -1532,11 +1542,21 @@ func (bc *BlockChain) InsertReceiptChain(blockChain types.Blocks, receiptChain [
 		var (
 			skipPresenceCheck = false
 			batch             = bc.db.NewBatch()
+			// Running total difficulty, seeded from the parent of the first block.
+			// See writeAncient: TD must be persisted on the snap-sync path too.
+			ptd = bc.GetTd(blockChain[0].ParentHash(), blockChain[0].NumberU64()-1)
 		)
 		for i, block := range blockChain {
 			// Short circuit insertion if shutting down or processing failed
 			if bc.insertStopped() {
 				return 0, errInsertionInterrupted
+			}
+			// Advance the running TD for every block, before any skip, so it stays
+			// aligned with the block number even across already-known blocks.
+			var td *big.Int
+			if ptd != nil {
+				td = new(big.Int).Add(ptd, block.Difficulty())
+				ptd = td
 			}
 			if !skipPresenceCheck {
 				// Ignore if the entire data is already known
@@ -1554,6 +1574,9 @@ func (bc *BlockChain) InsertReceiptChain(blockChain types.Blocks, receiptChain [
 			rawdb.WriteCanonicalHash(batch, block.Hash(), block.NumberU64())
 			rawdb.WriteBlock(batch, block)
 			rawdb.WriteRawReceipts(batch, block.Hash(), block.NumberU64(), receiptChain[i])
+			if td != nil {
+				rawdb.WriteTd(batch, block.Hash(), block.NumberU64(), td)
+			}
 
 			// Write everything belongs to the blocks into the database. So that
 			// we can ensure all components of body is completed(body, receipts)
