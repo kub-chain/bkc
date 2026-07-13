@@ -518,122 +518,166 @@ func (w *worker) resultLoop() {
 	for {
 		select {
 		case block := <-w.resultCh:
+			// Short circuit when receiving empty result.
 			if block == nil {
 				continue
 			}
 			// BBT: phase-metrics — timestamp the moment the sealed block returns
 			// from the engine, so the seal window (sign + hold until header.Time)
 			// can be measured as recvTime - task.createdAt, separate from the
-			// subsequent InsertChain (DB) time.
+			// subsequent write (DB commit) time.
 			recvTime := time.Now()
-			// Skip duplicate results caused by resubmitting.
+			// Short circuit when receiving duplicate result caused by resubmitting.
 			if w.miner.chain.HasBlock(block.Hash(), block.NumberU64()) {
 				continue
 			}
-			sealhash := w.miner.engine.SealHash(block.Header())
-
+			var (
+				sealhash = w.miner.engine.SealHash(block.Header())
+				hash     = block.Hash()
+			)
 			w.pendingTasksMu.RLock()
-			t, exist := w.pendingTasks[sealhash]
+			task, exist := w.pendingTasks[sealhash]
 			w.pendingTasksMu.RUnlock()
+			if !exist {
+				log.Error("Block found but no relative pending task", "number", block.Number(), "sealhash", sealhash, "hash", hash)
+				continue
+			}
+			// Different block could share same sealhash, deep copy here to prevent write-write conflict.
+			var (
+				receipts = make([]*types.Receipt, len(task.receipts))
+				logs     []*types.Log
+			)
+			for i, taskReceipt := range task.receipts {
+				receipt := new(types.Receipt)
+				receipts[i] = receipt
+				*receipt = *taskReceipt
 
+				// add block location fields
+				receipt.BlockHash = hash
+				receipt.BlockNumber = block.Number()
+				receipt.TransactionIndex = uint(i)
+
+				// Update the block hash in all logs since it is now available and not when the
+				// receipt/log of individual transactions were created.
+				receipt.Logs = make([]*types.Log, len(taskReceipt.Logs))
+				for j, taskLog := range taskReceipt.Logs {
+					l := new(types.Log)
+					receipt.Logs[j] = l
+					*l = *taskLog
+					l.BlockHash = hash
+				}
+				logs = append(logs, receipt.Logs...)
+			}
+			// Commit block and state to database.
 			writeStart := time.Now()
-			if _, err := w.miner.chain.InsertChain(types.Blocks{block}); err != nil {
-				log.Error("Clique: failed to insert sealed block",
-					"number", block.Number(), "hash", block.Hash(), "err", err)
+			_, err := w.miner.chain.WriteBlockAndSetHead(block, receipts, logs, task.state, true)
+			if err != nil {
+				log.Error("Failed writing block to chain", "err", err)
+				continue
+			}
+			log.Info("Successfully sealed new block", "number", block.Number(), "sealhash", sealhash, "hash", hash,
+				"txs", len(block.Transactions()), "elapsed", common.PrettyDuration(time.Since(task.createdAt)))
+
+			// BBT: deadline-interrupt — write-elapsed + slot-slack telemetry.
+			// pastHeaderTime = now - header.Time. On clique with
+			// sleep-and-sign seal, Seal sleeps until exactly header.Time then
+			// signs, so by the time the block is inserted we are always at
+			// least writeElapsed past header.Time — a small structural
+			// lateness that is not a problem. The smoking-gun condition is
+			// whether we've eaten into the next slot's safety budget, i.e.
+			// pastHeaderTime > DelayLeftOver: then the next commitWork's
+			// deadline timer fires effectively immediately. The threshold
+			// defaults to DefaultDelayLeftOver when the feature is off so the
+			// Warn still fires on genuinely catastrophic slowdowns. This
+			// signal is independent of the deadline-interrupt feature.
+			writeElapsed := time.Since(writeStart)
+			pastHeaderTime := time.Since(time.Unix(int64(block.Time()), 0))
+			lateThreshold := DefaultDelayLeftOver
+			if w.miner.config.DelayLeftOver != nil {
+				lateThreshold = *w.miner.config.DelayLeftOver
+			}
+			if pastHeaderTime > lateThreshold {
+				log.Warn("miner/phase block finished AFTER header.Time + DelayLeftOver — chain behind schedule",
+					"number", block.Number(), "txs", len(block.Transactions()),
+					"gas", block.GasUsed(), "writeElapsed", common.PrettyDuration(writeElapsed),
+					"pastHeaderTime", common.PrettyDuration(pastHeaderTime),
+					"threshold", common.PrettyDuration(lateThreshold))
 			} else {
-				var elapsed time.Duration
-				if exist {
-					elapsed = time.Since(t.createdAt)
-				}
-				log.Info("Clique: sealed new block",
-					"number", block.Number(), "hash", block.Hash(),
-					"txs", len(block.Transactions()), "elapsed", common.PrettyDuration(elapsed))
+				log.Info("miner/phase block write complete",
+					"number", block.Number(), "txs", len(block.Transactions()),
+					"gas", block.GasUsed(), "writeElapsed", common.PrettyDuration(writeElapsed),
+					"pastHeaderTime", common.PrettyDuration(pastHeaderTime))
+			}
 
-				// BBT: deadline-interrupt — write-elapsed + slot-slack telemetry.
-				// pastHeaderTime = now - header.Time. On clique with
-				// sleep-and-sign seal, Seal sleeps until exactly header.Time then
-				// signs, so by the time the block is inserted we are always at
-				// least writeElapsed past header.Time — a small structural
-				// lateness that is not a problem. The smoking-gun condition is
-				// whether we've eaten into the next slot's safety budget, i.e.
-				// pastHeaderTime > DelayLeftOver: then the next commitWork's
-				// deadline timer fires effectively immediately. The threshold
-				// defaults to DefaultDelayLeftOver when the feature is off so the
-				// Warn still fires on genuinely catastrophic slowdowns. This
-				// signal is independent of the deadline-interrupt feature.
-				writeElapsed := time.Since(writeStart)
-				pastHeaderTime := time.Since(time.Unix(int64(block.Time()), 0))
-				lateThreshold := DefaultDelayLeftOver
-				if w.miner.config.DelayLeftOver != nil {
-					lateThreshold = *w.miner.config.DelayLeftOver
+			// BBT: phase-metrics — emit the full per-phase breakdown for this
+			// block. The build-side phases (prepare/fill/finalize) travel on
+			// the task from generateWork; hold, signRel and insert are
+			// derived here.
+			//
+			// Split the old single "seal" window (createdAt → sealed
+			// block received) into hold and signRel. We do NOT measure
+			// the wait directly — it happens inside clique.Seal's
+			// goroutine. We RECONSTRUCT it from the clique contract
+			// "sleep until header.Time, then release": the deliberate
+			// wait is the gap from build-done (createdAt) to the slot
+			// boundary (header.Time); the release lands just past
+			// header.Time by the signing + scheduling cost. Hence:
+			//   hold    = header.Time - createdAt   (leftover headroom)
+			//   signRel = recvTime   - header.Time  (sign + scheduling)
+			// Exact for the common case (in-turn, local signer). Extra
+			// in-engine waits the miner can't see — out-of-turn wiggle,
+			// the post-Chaophraya OfficialNode window, slashing waits —
+			// inflate release past header.Time and fall into signRel. A
+			// block built past its own slot has no headroom: hold = 0.
+			headerTime := time.Unix(int64(block.Time()), 0)
+			var hold, signRel time.Duration
+			if task.createdAt.Before(headerTime) {
+				hold = headerTime.Sub(task.createdAt)
+				if signRel = recvTime.Sub(headerTime); signRel < 0 {
+					signRel = 0
 				}
-				if pastHeaderTime > lateThreshold {
-					log.Warn("miner/phase block finished AFTER header.Time + DelayLeftOver — chain behind schedule",
-						"number", block.Number(), "txs", len(block.Transactions()),
-						"gas", block.GasUsed(), "writeElapsed", common.PrettyDuration(writeElapsed),
-						"pastHeaderTime", common.PrettyDuration(pastHeaderTime),
-						"threshold", common.PrettyDuration(lateThreshold))
-				} else {
-					log.Info("miner/phase block write complete",
-						"number", block.Number(), "txs", len(block.Transactions()),
-						"gas", block.GasUsed(), "writeElapsed", common.PrettyDuration(writeElapsed),
-						"pastHeaderTime", common.PrettyDuration(pastHeaderTime))
-				}
+			} else {
+				signRel = recvTime.Sub(task.createdAt)
+			}
+			slack := -pastHeaderTime // +ve landed early, -ve landed late
 
-				// BBT: phase-metrics — emit the full per-phase breakdown for this
-				// block. The build-side phases (prepare/fill/finalize) travel on
-				// the task from generateWork; hold, signRel and insert are
-				// derived here. Guarded on exist: without the task there is no
-				// createdAt or build-phase data to attribute, so we skip rather
-				// than emit a skewed bar.
-				if exist {
-					// Split the old single "seal" window (createdAt → sealed
-					// block received) into hold and signRel. We do NOT measure
-					// the wait directly — it happens inside clique.Seal's
-					// goroutine. We RECONSTRUCT it from the clique contract
-					// "sleep until header.Time, then release": the deliberate
-					// wait is the gap from build-done (createdAt) to the slot
-					// boundary (header.Time); the release lands just past
-					// header.Time by the signing + scheduling cost. Hence:
-					//   hold    = header.Time - createdAt   (leftover headroom)
-					//   signRel = recvTime   - header.Time  (sign + scheduling)
-					// Exact for the common case (in-turn, local signer). Extra
-					// in-engine waits the miner can't see — out-of-turn wiggle,
-					// the post-Chaophraya OfficialNode window, slashing waits —
-					// inflate release past header.Time and fall into signRel. A
-					// block built past its own slot has no headroom: hold = 0.
-					headerTime := time.Unix(int64(block.Time()), 0)
-					var hold, signRel time.Duration
-					if t.createdAt.Before(headerTime) {
-						hold = headerTime.Sub(t.createdAt)
-						if signRel = recvTime.Sub(headerTime); signRel < 0 {
-							signRel = 0
-						}
-					} else {
-						signRel = recvTime.Sub(t.createdAt)
+			// BBT: cross-node handoff — raw timings of the handoff from the peer's
+			// parent block to this block's build:
+			//   parentArrival = parent.ReceivedAt - parent.Time: gossip+propagation
+			//                   latency of the peer's parent block.
+			//   parentImport  = time this node spent validating+inserting the peer's
+			//                   parent block. Both zero when we sealed the parent
+			//                   ourselves (no handoff).
+			var parentArrival, parentImport time.Duration
+			if parent := w.miner.chain.GetHeaderByHash(block.ParentHash()); parent != nil {
+				if arrival, importDur, ok := w.miner.chain.ImportTiming(block.ParentHash()); ok {
+					if !arrival.IsZero() {
+						parentArrival = arrival.Sub(time.Unix(int64(parent.Time), 0))
 					}
-					slack := -pastHeaderTime // +ve landed early, -ve landed late
-					w.recordBlockPhases(block, t.phases, hold, signRel, writeElapsed, slack)
-
-					// BBT: phase-metrics — per-block point for the "by block"
-					// dashboard (non-blocking; dropped if the writer is behind).
-					if w.profiler != nil {
-						w.profiler.record(phaseSample{
-							number:    block.NumberU64(),
-							blockTime: block.Time(),
-							prepare:   t.phases.prepare,
-							fill:      t.phases.fill,
-							finalize:  t.phases.finalize,
-							hold:      hold,
-							signRel:   signRel,
-							insert:    writeElapsed,
-							slack:     slack,
-							txs:       len(block.Transactions()),
-							gas:       block.GasUsed(),
-							deadline:  t.phases.deadlineFired,
-						})
-					}
+					parentImport = importDur
 				}
+			}
+			w.recordBlockPhases(block, task.phases, hold, signRel, writeElapsed, slack)
+
+			// BBT: phase-metrics — per-block point for the "by block"
+			// dashboard (non-blocking; dropped if the writer is behind).
+			if w.profiler != nil {
+				w.profiler.record(phaseSample{
+					number:        block.NumberU64(),
+					blockTime:     block.Time(),
+					prepare:       task.phases.prepare,
+					fill:          task.phases.fill,
+					finalize:      task.phases.finalize,
+					hold:          hold,
+					signRel:       signRel,
+					insert:        writeElapsed,
+					slack:         slack,
+					txs:           len(block.Transactions()),
+					gas:           block.GasUsed(),
+					deadline:      task.phases.deadlineFired,
+					parentArrival: parentArrival,
+					parentImport:  parentImport,
+				})
 			}
 
 		case <-w.exitCh:
