@@ -427,6 +427,19 @@ func (d *Downloader) ConfigSyncMode() SyncMode {
 	return d.moder.get(false)
 }
 
+// SkeletonHead returns the current head of the beacon header skeleton, or nil
+// if no skeleton sync is active. On PoSA chains without a consensus layer the
+// chain syncer uses it to keep the skeleton head tracking the network tip during
+// snap sync, which lets the in-place pivot-staleness logic in fetchHeaders move
+// the pivot forward and keep its state root inside peers' snapshot window.
+func (d *Downloader) SkeletonHead() *types.Header {
+	head, _, _, err := d.skeleton.Bounds()
+	if err != nil {
+		return nil
+	}
+	return head
+}
+
 // Synchronising reports whether a sync cycle is currently in flight.
 // Callers driving the downloader externally (e.g. PoSA chainSyncer
 // without a consensus layer) use this to avoid retargeting an
