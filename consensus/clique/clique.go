@@ -253,33 +253,52 @@ func (c *Clique) isToSystemContract(to common.Address, snap *Snapshot) bool {
 	if to == (common.Address{}) {
 		return false
 	}
-	systemContracts := map[common.Address]bool{
-		c.config.Clique.ValidatorContractV2: true,
-		c.config.Clique.ValidatorContract:   true,
-		snap.SystemContracts.StakeManager:   true,
-		snap.SystemContracts.SlashManager:   true,
-	}
-	return systemContracts[to]
+	// Direct comparisons, not a map: this is reached per transaction on the
+	// import path, and building a 4-entry map here would allocate every call.
+	return to == c.config.Clique.ValidatorContractV2 ||
+		to == c.config.Clique.ValidatorContract ||
+		to == snap.SystemContracts.StakeManager ||
+		to == snap.SystemContracts.SlashManager
 }
 
 // IsSystemTransaction implements consensus.PoSA, returning true for zero-gas
 // coinbase→system-contract transactions injected by the engine.
+//
+// This runs for every transaction of every imported block, so the checks are
+// ordered cheapest-and-most-selective first and the hot path (a normal user
+// transaction) must not allocate:
+//
+//   - Gas price is the most selective filter — a system tx always has zero gas
+//     price and virtually no user tx does. GasFeeCapIntCmp reads the inner
+//     big.Int directly, and gasFeeCap() equals gasPrice() for every transaction
+//     type, so this is exactly GasPrice()==0 but without the defensive heap
+//     copy that tx.GasPrice() and tx.To() each allocate per call. ~All traffic
+//     is rejected here in one comparison, before any address copy, snapshot
+//     lookup, or signature recovery.
+//   - types.Sender is a full ECDSA recovery on a cache miss and, using the
+//     engine's own signer, evicts the sender the processor cached under the
+//     fork signer — forcing a second recovery downstream. It runs last, only
+//     for zero-gas-price txs already confirmed to target a system contract.
 func (c *Clique) IsSystemTransaction(tx *types.Transaction, header *types.Header, chain consensus.ChainHeaderReader) (bool, error) {
-	if tx.To() == nil {
+	if tx.GasFeeCapIntCmp(common.Big0) != 0 {
+		return false, nil
+	}
+	to := tx.To()
+	if to == nil {
+		return false, nil
+	}
+	snap, err := c.snapshot(chain, header.Number.Uint64()-1, header.ParentHash, nil)
+	if err != nil {
+		return false, errGetSnapshotFailed
+	}
+	if !c.isToSystemContract(*to, snap) {
 		return false, nil
 	}
 	sender, err := types.Sender(c.signer, tx)
 	if err != nil {
 		return false, errors.New("UnAuthorized transaction")
 	}
-	snap, err := c.snapshot(chain, header.Number.Uint64()-1, header.ParentHash, nil)
-	if err != nil {
-		return false, errGetSnapshotFailed
-	}
-	if sender == header.Coinbase && c.isToSystemContract(*tx.To(), snap) && tx.GasPrice().Cmp(big.NewInt(0)) == 0 {
-		return true, nil
-	}
-	return false, nil
+	return sender == header.Coinbase, nil
 }
 
 // Author implements consensus.Engine, returning the Ethereum address recovered
