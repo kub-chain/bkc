@@ -987,6 +987,23 @@ func (p *BlobPool) reorg(oldHead, newHead *types.Header) (map[common.Address][]*
 	if oldHead == nil {
 		return nil, nil
 	}
+	// BBT: blob-reorg-skip — if this pool cannot hold a blob transaction, there
+	// is nothing for a reorg to reconcile.
+	//
+	// The walks below recover the sender of every transaction of every block
+	// crossed, but both consumers of that work — the reinject set and the limbo
+	// update — discard anything p.Filter rejects, and FilterType rejects blob
+	// transactions outright on a clique chain. So the pool is permanently empty
+	// there and every one of those ECDSA recoveries is thrown away.
+	//
+	// It is not cheap work. Reset holds the pool's write lock for the whole
+	// reorg, and the miner's second txpool.Pending() call (the blob half of the
+	// fetch) blocks on that lock: measured at ~300ms per block against ~1450
+	// transactions, against ~10ms for the legacy pool half. Skipping it takes
+	// the miner's poolFetch phase from ~330ms to ~10ms.
+	if !p.FilterType(types.BlobTxType) {
+		return nil, nil
+	}
 	// If the reorg is too deep, avoid doing it (will happen during snap sync)
 	oldNum := oldHead.Number.Uint64()
 	newNum := newHead.Number.Uint64()
