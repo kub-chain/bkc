@@ -287,6 +287,9 @@ func New(config Config, chain BlockChain) *LegacyPool {
 		initDoneCh:      make(chan struct{}),
 	}
 	pool.priced = newPricedList(pool.all)
+	// BBT: lazy-cache — stamp the resolver now that pool exists; the lookup is
+	// not reachable by any other goroutine until the pool is started.
+	pool.all.resolver = pool
 
 	return pool
 }
@@ -529,18 +532,19 @@ func (pool *LegacyPool) Pending(filter txpool.PendingFilter) (map[common.Address
 			}
 		}
 		if len(txs) > 0 {
+			// BBT: lazy-cache — reuse the handle built when the transaction
+			// entered the pool. The fallback covers transactions parked in
+			// pending without a lookup entry (internal shuffles that pass
+			// addAll=false, and tests that call promoteTx directly); it builds
+			// a throwaway rather than populating the cache, so Add and Remove
+			// stay the only writers.
 			lazies := make([]*txpool.LazyTransaction, len(txs))
 			for i := 0; i < len(txs); i++ {
-				lazies[i] = &txpool.LazyTransaction{
-					Pool:      pool,
-					Hash:      txs[i].Hash(),
-					Tx:        txs[i],
-					Time:      txs[i].Time(),
-					GasFeeCap: uint256.MustFromBig(txs[i].GasFeeCap()),
-					GasTipCap: uint256.MustFromBig(txs[i].GasTipCap()),
-					Gas:       txs[i].Gas(),
-					BlobGas:   txs[i].BlobGas(),
+				if lazy := pool.all.Lazy(txs[i].Hash()); lazy != nil {
+					lazies[i] = lazy
+					continue
 				}
+				lazies[i] = pool.all.newLazy(txs[i])
 			}
 			pending[addr] = lazies
 			count += len(lazies)
@@ -1655,14 +1659,58 @@ type lookup struct {
 	txs   map[common.Hash]*types.Transaction
 
 	auths map[common.Address][]common.Hash // All accounts with a pooled authorization
+
+	// BBT: lazy-cache — the LazyTransaction handed to the miner for each pooled
+	// transaction, built once on Add instead of once per Pending() call.
+	//
+	// Every field of a LazyTransaction is derived from an immutable transaction
+	// (hash, first-seen time, fee caps, gas, blob gas), so the value is constant
+	// for the whole time the transaction sits in the pool — yet Pending()
+	// rebuilt it from scratch for every pooled transaction on every block. At a
+	// 1s block time that was ~7 allocations per transaction per second, pool-wide.
+	//
+	// Keyed and lifecycled exactly like txs: one insert in Add, one delete in
+	// Remove, dropped wholesale in Clear. Living on lookup rather than on
+	// LegacyPool is what makes that guarantee cheap to see — the map cannot
+	// outlive pool membership because it is written in the same two places.
+	lazies map[common.Hash]*txpool.LazyTransaction
+
+	// resolver is stamped into every cached LazyTransaction so a handle whose
+	// transaction was dropped can still be resolved. Set once by New before the
+	// pool is started; nil in tests that construct a bare lookup.
+	resolver txpool.LazyResolver
 }
 
 // newLookup returns a new lookup structure.
 func newLookup() *lookup {
 	return &lookup{
-		txs:   make(map[common.Hash]*types.Transaction),
-		auths: make(map[common.Address][]common.Hash),
+		txs:    make(map[common.Hash]*types.Transaction),
+		auths:  make(map[common.Address][]common.Hash),
+		lazies: make(map[common.Hash]*txpool.LazyTransaction),
 	}
+}
+
+// newLazy builds the immutable miner-facing handle for a transaction.
+func (t *lookup) newLazy(tx *types.Transaction) *txpool.LazyTransaction {
+	return &txpool.LazyTransaction{
+		Pool:      t.resolver,
+		Hash:      tx.Hash(),
+		Tx:        tx,
+		Time:      tx.Time(),
+		GasFeeCap: uint256.MustFromBig(tx.GasFeeCap()),
+		GasTipCap: uint256.MustFromBig(tx.GasTipCap()),
+		Gas:       tx.Gas(),
+		BlobGas:   tx.BlobGas(),
+	}
+}
+
+// Lazy returns the cached miner handle for a transaction, or nil if the
+// transaction is not tracked by this lookup.
+func (t *lookup) Lazy(hash common.Hash) *txpool.LazyTransaction {
+	t.lock.RLock()
+	defer t.lock.RUnlock()
+
+	return t.lazies[hash]
 }
 
 // Range calls f on each key and value present in the map. The callback passed
@@ -1711,7 +1759,9 @@ func (t *lookup) Add(tx *types.Transaction) {
 	t.slots += numSlots(tx)
 	slotsGauge.Update(int64(t.slots))
 
-	t.txs[tx.Hash()] = tx
+	hash := tx.Hash()
+	t.txs[hash] = tx
+	t.lazies[hash] = t.newLazy(tx)
 	t.addAuthorities(tx)
 }
 
@@ -1730,6 +1780,7 @@ func (t *lookup) Remove(hash common.Hash) {
 	slotsGauge.Update(int64(t.slots))
 
 	delete(t.txs, hash)
+	delete(t.lazies, hash)
 }
 
 // Clear resets the lookup structure, removing all stored entries.
@@ -1740,6 +1791,7 @@ func (t *lookup) Clear() {
 	t.slots = 0
 	t.txs = make(map[common.Hash]*types.Transaction)
 	t.auths = make(map[common.Address][]common.Hash)
+	t.lazies = make(map[common.Hash]*txpool.LazyTransaction)
 }
 
 // TxsBelowTip finds all remote transactions below the given tip threshold.
