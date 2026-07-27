@@ -1679,27 +1679,42 @@ func (bc *BlockChain) writeBlockWithState(block *types.Block, receipts []*types.
 	//
 	// Note all the components of block(hash->number map, header, body, receipts)
 	// should be written atomically. BlockBatch is used for containing all components.
-	var (
-		batch = bc.db.NewBatch()
-		start = time.Now()
-	)
-	defer batch.Close()
-
-	rawdb.WriteBlock(batch, block)
-	// Compute and persist total difficulty. Restored from pre-merge geth so
-	// clique chains can advertise an accurate TD over eth/66 to old peers.
-	// Falls back gracefully on chains where the parent TD is missing (e.g.
-	// existing databases initialised before this restore).
-	if ptd := rawdb.ReadTd(bc.db, block.ParentHash(), block.NumberU64()-1); ptd != nil {
-		td := new(big.Int).Add(ptd, block.Difficulty())
-		rawdb.WriteTd(batch, block.Hash(), block.NumberU64(), td)
-	}
-	rawdb.WriteReceipts(batch, block.Hash(), block.NumberU64(), receipts)
-	rawdb.WritePreimages(batch, statedb.Preimages())
-	if err := batch.Write(); err != nil {
-		log.Crit("Failed to write block into disk", "err", err)
-	}
-	log.Debug("Committed block data", "size", common.StorageSize(batch.ValueSize()), "elapsed", common.PrettyDuration(time.Since(start)))
+	//
+	// BBT: concurrent-batch-write — the leveldb block batch (block/td/receipts/
+	// preimages) and the state trie commit (statedb.Commit → pathdb buffer) touch
+	// disjoint data with no dependency between them. Ported from BSC: run the
+	// block batch on its own goroutine so it overlaps statedb.Commit, turning the
+	// Insert cost from sum(batch, commit) into max(batch, commit). A failed block
+	// write is unrecoverable, so the goroutine keeps the original log.Crit (fatal)
+	// — no error channel needed. This reduces Insert/ParentImport mean; the tail
+	// (pathdb waitFlush stall) lives on the commit branch and is unaffected — that
+	// is bounded separately by TrieDirtyCache.
+	start := time.Now()
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		batch := bc.db.NewBatch()
+		defer batch.Close()
+		rawdb.WriteBlock(batch, block)
+		// Compute and persist total difficulty. Restored from pre-merge geth so
+		// clique chains can advertise an accurate TD over eth/66 to old peers.
+		// Falls back gracefully on chains where the parent TD is missing (e.g.
+		// existing databases initialised before this restore).
+		if ptd := rawdb.ReadTd(bc.db, block.ParentHash(), block.NumberU64()-1); ptd != nil {
+			td := new(big.Int).Add(ptd, block.Difficulty())
+			rawdb.WriteTd(batch, block.Hash(), block.NumberU64(), td)
+		}
+		rawdb.WriteReceipts(batch, block.Hash(), block.NumberU64(), receipts)
+		rawdb.WritePreimages(batch, statedb.Preimages())
+		if err := batch.Write(); err != nil {
+			log.Crit("Failed to write block into disk", "err", err)
+		}
+		log.Debug("Committed block data", "size", common.StorageSize(batch.ValueSize()), "elapsed", common.PrettyDuration(time.Since(start)))
+	}()
+	// Barrier: the block batch must be durable before this function returns, so a
+	// later canonical-head write can never point at a block whose body is missing.
+	defer wg.Wait()
 
 	var (
 		err           error
