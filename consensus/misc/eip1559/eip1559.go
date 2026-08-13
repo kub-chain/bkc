@@ -27,14 +27,58 @@ import (
 	"github.com/ethereum/go-ethereum/params"
 )
 
+// EIP1559Config holds configurable EIP-1559 parameters that can be read from
+// the StakeManagerV4 contract storage. Zero values mean "use defaults".
+type EIP1559Config struct {
+	ElasticityMultiplier     uint64   // slot 9  — gas target = gasLimit / elasticity
+	BaseFee                  *big.Int // slot 10 — floor for baseFee
+	BaseFeeChangeDenominator uint64   // slot 16 — max base fee change per block = 1/denominator
+}
+
+// DefaultEIP1559Config returns the hardcoded default values.
+func DefaultEIP1559Config() EIP1559Config {
+	return EIP1559Config{
+		ElasticityMultiplier:     params.ElasticityMultiplier,
+		BaseFee:                  new(big.Int).SetUint64(params.InitialBaseFee),
+		BaseFeeChangeDenominator: params.BaseFeeChangeDenominator,
+	}
+}
+
+// ElasticityMultiplier returns the effective elasticity multiplier for config,
+// falling back to the hardcoded default when unset.
+func ElasticityMultiplier(config *params.ChainConfig) uint64 {
+	if config.ElasticityMultiplier != 0 {
+		return config.ElasticityMultiplier
+	}
+	return params.ElasticityMultiplier
+}
+
 // VerifyEIP1559Header verifies some header attributes which were changed in EIP-1559,
 // - gas limit check
 // - basefee check
 func VerifyEIP1559Header(config *params.ChainConfig, parent, header *types.Header) error {
+	eip1559 := DefaultEIP1559Config()
+	if config.ElasticityMultiplier != 0 {
+		eip1559.ElasticityMultiplier = config.ElasticityMultiplier
+	}
+	if config.BaseFee != nil {
+		eip1559.BaseFee = new(big.Int).Set(config.BaseFee)
+	}
+	if config.BaseFeeChangeDenominator != 0 {
+		eip1559.BaseFeeChangeDenominator = config.BaseFeeChangeDenominator
+	}
+
 	// Verify that the gas limit remains within allowed bounds
 	parentGasLimit := parent.GasLimit
 	if !config.IsLondon(parent.Number) {
-		parentGasLimit = parent.GasLimit * config.ElasticityMultiplier()
+		// Fork activation: gasLimit didn't represent "2x target" yet, so
+		// rescale by the new elasticity outright to keep target continuous.
+		parentGasLimit = parent.GasLimit * eip1559.ElasticityMultiplier
+	} else if config.PreviousElasticityMultiplier != 0 && config.PreviousElasticityMultiplier != eip1559.ElasticityMultiplier {
+		// Elasticity changed via governance after London was already active:
+		// rescale gasLimit by the ratio of new/old so the target stays
+		// continuous across the change, same reasoning as fork activation.
+		parentGasLimit = parent.GasLimit * eip1559.ElasticityMultiplier / config.PreviousElasticityMultiplier
 	}
 	if err := misc.VerifyGaslimit(parentGasLimit, header.GasLimit); err != nil {
 		return err
@@ -58,45 +102,57 @@ func VerifyEIP1559Header(config *params.ChainConfig, parent, header *types.Heade
 
 // CalcBaseFee calculates the basefee of the header.
 func CalcBaseFee(config *params.ChainConfig, parent *types.Header) *big.Int {
-	// If the current block is the first EIP-1559 block, return the InitialBaseFee.
-	if !config.IsLondon(parent.Number) {
-		return new(big.Int).SetUint64(params.InitialBaseFee)
+	eip1559 := DefaultEIP1559Config()
+	if config.ElasticityMultiplier != 0 {
+		eip1559.ElasticityMultiplier = config.ElasticityMultiplier
+	}
+	if config.BaseFee != nil {
+		eip1559.BaseFee = new(big.Int).Set(config.BaseFee)
+	}
+	if config.BaseFeeChangeDenominator != 0 {
+		eip1559.BaseFeeChangeDenominator = config.BaseFeeChangeDenominator
 	}
 
-	parentGasTarget := parent.GasLimit / config.ElasticityMultiplier()
+	// If the current block is the first EIP-1559 block, return the BaseFee.
+	if !config.IsLondon(parent.Number) {
+		return new(big.Int).Set(eip1559.BaseFee)
+	}
+
+	var (
+		parentGasTarget          = parent.GasLimit / eip1559.ElasticityMultiplier
+		parentGasTargetBig       = new(big.Int).SetUint64(parentGasTarget)
+		baseFeeChangeDenominator = new(big.Int).SetUint64(eip1559.BaseFeeChangeDenominator)
+	)
 	// If the parent gasUsed is the same as the target, the baseFee remains unchanged.
 	if parent.GasUsed == parentGasTarget {
 		return new(big.Int).Set(parent.BaseFee)
 	}
-
-	var (
-		num   = new(big.Int)
-		denom = new(big.Int)
-	)
-
 	if parent.GasUsed > parentGasTarget {
 		// If the parent block used more gas than its target, the baseFee should increase.
-		// max(1, parentBaseFee * gasUsedDelta / parentGasTarget / baseFeeChangeDenominator)
-		num.SetUint64(parent.GasUsed - parentGasTarget)
-		num.Mul(num, parent.BaseFee)
-		num.Div(num, denom.SetUint64(parentGasTarget))
-		num.Div(num, denom.SetUint64(config.BaseFeeChangeDenominator()))
-		if num.Cmp(common.Big1) < 0 {
-			return num.Add(parent.BaseFee, common.Big1)
+		gasUsedDelta := new(big.Int).SetUint64(parent.GasUsed - parentGasTarget)
+		x := new(big.Int).Mul(parent.BaseFee, gasUsedDelta)
+		y := x.Div(x, parentGasTargetBig)
+		baseFeeDelta := x.Div(y, baseFeeChangeDenominator)
+		if baseFeeDelta.Cmp(common.Big1) < 0 {
+			baseFeeDelta = common.Big1
 		}
-		return num.Add(parent.BaseFee, num)
+
+		newBaseFee := x.Add(parent.BaseFee, baseFeeDelta)
+		if newBaseFee.Cmp(eip1559.BaseFee) < 0 {
+			return new(big.Int).Set(eip1559.BaseFee)
+		}
+		return newBaseFee
 	} else {
 		// Otherwise if the parent block used less gas than its target, the baseFee should decrease.
-		// max(0, parentBaseFee * gasUsedDelta / parentGasTarget / baseFeeChangeDenominator)
-		num.SetUint64(parentGasTarget - parent.GasUsed)
-		num.Mul(num, parent.BaseFee)
-		num.Div(num, denom.SetUint64(parentGasTarget))
-		num.Div(num, denom.SetUint64(config.BaseFeeChangeDenominator()))
+		gasUsedDelta := new(big.Int).SetUint64(parentGasTarget - parent.GasUsed)
+		x := new(big.Int).Mul(parent.BaseFee, gasUsedDelta)
+		y := x.Div(x, parentGasTargetBig)
+		baseFeeDelta := x.Div(y, baseFeeChangeDenominator)
 
-		baseFee := num.Sub(parent.BaseFee, num)
-		if baseFee.Cmp(common.Big0) < 0 {
-			baseFee = common.Big0
+		newBaseFee := x.Sub(parent.BaseFee, baseFeeDelta)
+		if newBaseFee.Cmp(eip1559.BaseFee) < 0 {
+			return new(big.Int).Set(eip1559.BaseFee)
 		}
-		return baseFee
+		return newBaseFee
 	}
 }

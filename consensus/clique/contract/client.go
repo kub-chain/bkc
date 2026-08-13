@@ -748,3 +748,237 @@ func (m callmsg) GasPrice() *big.Int   { return m.CallMsg.GasPrice }
 func (m callmsg) Gas() uint64          { return m.CallMsg.Gas }
 func (m callmsg) Value() *big.Int      { return m.CallMsg.Value }
 func (m callmsg) Data() []byte         { return m.CallMsg.Data }
+
+func (cc *ContractClient) GetElasticityMultiplier(ctx context.Context, header *types.Header, stakeManager common.Address) (*big.Int, error) {
+	blockNr := rpc.BlockNumberOrHashWithHash(header.ParentHash, false)
+	method := "elasticityMultiplier"
+	data, err := cc.stakeManagerABI.Pack(method)
+	if err != nil {
+		return nil, err
+	}
+
+	msgData := (hexutil.Bytes)(data)
+	gas := (hexutil.Uint64)(uint64(math.MaxUint64 / 2))
+	result, err := cc.ethAPI.Call(ctx, ethapi.TransactionArgs{
+		Gas:  &gas,
+		To:   &stakeManager,
+		Data: &msgData,
+	}, &blockNr, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	var ret0 *big.Int
+	if err := cc.stakeManagerABI.UnpackIntoInterface(&ret0, method, result); err != nil {
+		return nil, err
+	}
+	return ret0, nil
+}
+
+func (cc *ContractClient) GetActiveElasticityMultiplier(ctx context.Context, header *types.Header, stakeManager common.Address) (*big.Int, error) {
+	blockNr := rpc.BlockNumberOrHashWithHash(header.ParentHash, false)
+	method := "getActiveElasticityMultiplier"
+	data, err := cc.stakeManagerABI.Pack(method)
+	if err != nil {
+		return nil, err
+	}
+
+	msgData := (hexutil.Bytes)(data)
+	gas := (hexutil.Uint64)(uint64(math.MaxUint64 / 2))
+	result, err := cc.ethAPI.Call(ctx, ethapi.TransactionArgs{
+		Gas:  &gas,
+		To:   &stakeManager,
+		Data: &msgData,
+	}, &blockNr, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	var ret0 *big.Int
+	if err := cc.stakeManagerABI.UnpackIntoInterface(&ret0, method, result); err != nil {
+		return nil, err
+	}
+	return ret0, nil
+}
+
+func (cc *ContractClient) GetActiveBaseFee(ctx context.Context, header *types.Header, stakeManager common.Address) (*big.Int, error) {
+	blockNr := rpc.BlockNumberOrHashWithHash(header.ParentHash, false)
+	method := "getActiveBaseFee"
+	data, err := cc.stakeManagerABI.Pack(method)
+	if err != nil {
+		return nil, err
+	}
+
+	msgData := (hexutil.Bytes)(data)
+	gas := (hexutil.Uint64)(uint64(math.MaxUint64 / 2))
+	result, err := cc.ethAPI.Call(ctx, ethapi.TransactionArgs{
+		Gas:  &gas,
+		To:   &stakeManager,
+		Data: &msgData,
+	}, &blockNr, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	var ret0 *big.Int
+	if err := cc.stakeManagerABI.UnpackIntoInterface(&ret0, method, result); err != nil {
+		return nil, err
+	}
+	return ret0, nil
+}
+
+func (cc *ContractClient) GetBaseFeeChangeDenominator(ctx context.Context, header *types.Header, stakeManager common.Address) (*big.Int, error) {
+	blockNr := rpc.BlockNumberOrHashWithHash(header.ParentHash, false)
+	method := "baseFeeChangeDenominator"
+	data, err := cc.stakeManagerABI.Pack(method)
+	if err != nil {
+		return nil, err
+	}
+
+	msgData := (hexutil.Bytes)(data)
+	gas := (hexutil.Uint64)(uint64(math.MaxUint64 / 2))
+	result, err := cc.ethAPI.Call(ctx, ethapi.TransactionArgs{
+		Gas:  &gas,
+		To:   &stakeManager,
+		Data: &msgData,
+	}, &blockNr, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	var ret0 *big.Int
+	if err := cc.stakeManagerABI.UnpackIntoInterface(&ret0, method, result); err != nil {
+		return nil, err
+	}
+	return ret0, nil
+}
+
+func (cc *ContractClient) GetActiveBaseFeeChangeDenominator(ctx context.Context, header *types.Header, stakeManager common.Address) (*big.Int, error) {
+	blockNr := rpc.BlockNumberOrHashWithHash(header.ParentHash, false)
+	method := "getActiveBaseFeeChangeDenominator"
+	data, err := cc.stakeManagerABI.Pack(method)
+	if err != nil {
+		return nil, err
+	}
+
+	msgData := (hexutil.Bytes)(data)
+	gas := (hexutil.Uint64)(uint64(math.MaxUint64 / 2))
+	result, err := cc.ethAPI.Call(ctx, ethapi.TransactionArgs{
+		Gas:  &gas,
+		To:   &stakeManager,
+		Data: &msgData,
+	}, &blockNr, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	var ret0 *big.Int
+	if err := cc.stakeManagerABI.UnpackIntoInterface(&ret0, method, result); err != nil {
+		return nil, err
+	}
+	return ret0, nil
+}
+
+func (cc *ContractClient) GetBurnRatio(ctx context.Context, header *types.Header, stakeManager common.Address) (*big.Int, error) {
+	blockNr := rpc.BlockNumberOrHashWithHash(header.ParentHash, false)
+	method := "burnRatio"
+	data, err := cc.stakeManagerABI.Pack(method)
+	if err != nil {
+		return nil, err
+	}
+
+	msgData := (hexutil.Bytes)(data)
+	gas := (hexutil.Uint64)(uint64(math.MaxUint64 / 2))
+	result, err := cc.ethAPI.Call(ctx, ethapi.TransactionArgs{
+		Gas:  &gas,
+		To:   &stakeManager,
+		Data: &msgData,
+	}, &blockNr, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	var ret0 uint16
+	if err := cc.stakeManagerABI.UnpackIntoInterface(&ret0, method, result); err != nil {
+		return nil, err
+	}
+	return big.NewInt(int64(ret0)), nil
+}
+
+func (cc *ContractClient) GetActiveBurnRatio(ctx context.Context, header *types.Header, stakeManager common.Address) (*big.Int, error) {
+	blockNr := rpc.BlockNumberOrHashWithHash(header.ParentHash, false)
+	method := "getActiveBurnRatio"
+	data, err := cc.stakeManagerABI.Pack(method)
+	if err != nil {
+		return nil, err
+	}
+
+	msgData := (hexutil.Bytes)(data)
+	gas := (hexutil.Uint64)(uint64(math.MaxUint64 / 2))
+	result, err := cc.ethAPI.Call(ctx, ethapi.TransactionArgs{
+		Gas:  &gas,
+		To:   &stakeManager,
+		Data: &msgData,
+	}, &blockNr, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	var ret0 uint16
+	if err := cc.stakeManagerABI.UnpackIntoInterface(&ret0, method, result); err != nil {
+		return nil, err
+	}
+	return big.NewInt(int64(ret0)), nil
+}
+
+func (cc *ContractClient) GetBurnCap(ctx context.Context, header *types.Header, stakeManager common.Address) (*big.Int, error) {
+	blockNr := rpc.BlockNumberOrHashWithHash(header.ParentHash, false)
+	method := "burnCap"
+	data, err := cc.stakeManagerABI.Pack(method)
+	if err != nil {
+		return nil, err
+	}
+
+	msgData := (hexutil.Bytes)(data)
+	gas := (hexutil.Uint64)(uint64(math.MaxUint64 / 2))
+	result, err := cc.ethAPI.Call(ctx, ethapi.TransactionArgs{
+		Gas:  &gas,
+		To:   &stakeManager,
+		Data: &msgData,
+	}, &blockNr, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	var ret0 *big.Int
+	if err := cc.stakeManagerABI.UnpackIntoInterface(&ret0, method, result); err != nil {
+		return nil, err
+	}
+	return ret0, nil
+}
+
+func (cc *ContractClient) GetTotalBurned(ctx context.Context, header *types.Header, stakeManager common.Address) (*big.Int, error) {
+	blockNr := rpc.BlockNumberOrHashWithHash(header.ParentHash, false)
+	method := "totalBurned"
+	data, err := cc.stakeManagerABI.Pack(method)
+	if err != nil {
+		return nil, err
+	}
+
+	msgData := (hexutil.Bytes)(data)
+	gas := (hexutil.Uint64)(uint64(math.MaxUint64 / 2))
+	result, err := cc.ethAPI.Call(ctx, ethapi.TransactionArgs{
+		Gas:  &gas,
+		To:   &stakeManager,
+		Data: &msgData,
+	}, &blockNr, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	var ret0 *big.Int
+	if err := cc.stakeManagerABI.UnpackIntoInterface(&ret0, method, result); err != nil {
+		return nil, err
+	}
+	return ret0, nil
+}

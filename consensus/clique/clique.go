@@ -39,6 +39,7 @@ import (
 	"github.com/ethereum/go-ethereum/consensus/clique/hardfork"
 	"github.com/ethereum/go-ethereum/consensus/clique/hardfork/basel"
 	"github.com/ethereum/go-ethereum/consensus/clique/hardfork/lausanne"
+	"github.com/ethereum/go-ethereum/consensus/clique/hardfork/london"
 	"github.com/ethereum/go-ethereum/consensus/clique/utils"
 	"github.com/ethereum/go-ethereum/consensus/misc"
 	"github.com/ethereum/go-ethereum/consensus/misc/eip1559"
@@ -73,6 +74,7 @@ const (
 type SignerFn func(accounts.Account, string, []byte) ([]byte, error)
 
 // Clique proof-of-authority protocol constants.
+// Also included PoS constants.
 var (
 	epochLength = uint64(30000) // Default number of blocks after which to checkpoint and reset the pending votes
 
@@ -501,6 +503,11 @@ func (c *Clique) verifyCascadingFields(chain consensus.ChainHeaderReader, header
 	if header.GasUsed > header.GasLimit {
 		return fmt.Errorf("invalid gasUsed: have %d, gasLimit %d", header.GasUsed, header.GasLimit)
 	}
+	// Retrieve the snapshot needed to verify this header and cache it
+	snap, err := c.snapshot(chain, number-1, header.ParentHash, parents)
+	if err != nil {
+		return err
+	}
 	if !chain.Config().IsLondon(header.Number) {
 		// Verify BaseFee not present before EIP-1559 fork.
 		if header.BaseFee != nil {
@@ -509,24 +516,50 @@ func (c *Clique) verifyCascadingFields(chain consensus.ChainHeaderReader, header
 		if err := misc.VerifyGaslimit(parent.GasLimit, header.GasLimit); err != nil {
 			return err
 		}
-	} else if err := eip1559.VerifyEIP1559Header(chain.Config(), parent, header); err != nil {
-		// Verify the header's EIP-1559 attributes.
-		return err
-	}
-	// Retrieve the snapshot needed to verify this header and cache it
-	snap, err := c.snapshot(chain, number-1, header.ParentHash, parents)
-	if err != nil {
-		return err
+	} else {
+		// Verify the header's EIP-1559 attributes using on-chain config via contract call.
+		eip1559Cfg := eip1559.DefaultEIP1559Config()
+		stakeManager := snap.SystemContracts.StakeManager
+		var prevElasticity uint64
+		if stakeManager != (common.Address{}) && c.contractClient != nil {
+			ctx := context.Background()
+			if elasticity, err := c.contractClient.GetActiveElasticityMultiplier(ctx, parent, stakeManager); err == nil && elasticity != nil && elasticity.Sign() > 0 {
+				eip1559Cfg.ElasticityMultiplier = elasticity.Uint64()
+			}
+			if baseFee, err := c.contractClient.GetActiveBaseFee(ctx, parent, stakeManager); err == nil && baseFee != nil && baseFee.Sign() > 0 {
+				eip1559Cfg.BaseFee = baseFee
+			}
+			if denom, err := c.contractClient.GetActiveBaseFeeChangeDenominator(ctx, parent, stakeManager); err == nil && denom != nil && denom.Sign() > 0 {
+				eip1559Cfg.BaseFeeChangeDenominator = denom.Uint64()
+			}
+			if eip1559Cfg.ElasticityMultiplier == 0 {
+				eip1559Cfg.ElasticityMultiplier = params.ElasticityMultiplier
+			}
+			if grandparent := chain.GetHeader(parent.ParentHash, number-2); grandparent != nil {
+				if elasticity, err := c.contractClient.GetActiveElasticityMultiplier(ctx, grandparent, stakeManager); err == nil && elasticity != nil && elasticity.Sign() > 0 {
+					prevElasticity = elasticity.Uint64()
+				}
+			}
+		}
+		chain.Config().ElasticityMultiplier = eip1559Cfg.ElasticityMultiplier
+		chain.Config().PreviousElasticityMultiplier = prevElasticity
+		chain.Config().BaseFee = eip1559Cfg.BaseFee
+		chain.Config().BaseFeeChangeDenominator = eip1559Cfg.BaseFeeChangeDenominator
+		if err := eip1559.VerifyEIP1559Header(chain.Config(), parent, header); err != nil {
+			return err
+		}
 	}
 	// Pre-Chaophraya: If the block is a checkpoint block, verify the signer list
 	if !chain.Config().IsChaophraya(header.Number) && isOnEpochStart(c.config, header.Number) {
 		signers := make([]byte, len(snap.Signers)*common.AddressLength)
-		for i, signer := range snap.signers() {
-			copy(signers[i*common.AddressLength:], signer[:])
+		for i, val := range snap.signers() {
+			copy(signers[i*common.AddressLength:], val[:])
 		}
 		extraSuffix := len(header.Extra) - extraSeal
-		if !bytes.Equal(header.Extra[extraVanity:extraSuffix], signers) {
-			return errMismatchingCheckpointSigners
+		if !c.config.IsChaophraya(header.Number) {
+			if !bytes.Equal(header.Extra[extraVanity:extraSuffix], signers) {
+				return errMismatchingCheckpointSigners
+			}
 		}
 	}
 	// All basic checks passed, verify the seal and return
@@ -634,6 +667,7 @@ func (c *Clique) snapshot(chain consensus.ChainHeaderReader, number uint64, hash
 		headers = append(headers, header)
 		number, hash = number-1, header.ParentHash
 	}
+
 	// Previous snapshot found, apply any pending headers on top of it
 	for i := 0; i < len(headers)/2; i++ {
 		headers[i], headers[len(headers)-1-i] = headers[len(headers)-1-i], headers[i]
@@ -653,6 +687,7 @@ func (c *Clique) snapshot(chain consensus.ChainHeaderReader, number uint64, hash
 		}
 		log.Trace("Stored voting snapshot to disk", "number", snap.Number, "hash", snap.Hash)
 	}
+
 	return snap, err
 }
 
@@ -665,10 +700,6 @@ func (c *Clique) VerifyUncles(chain consensus.ChainReader, block *types.Block) e
 	return nil
 }
 
-// verifySeal checks whether the signature contained in the header satisfies the
-// consensus protocol requirements. The method accepts an optional list of parent
-// headers that aren't yet part of the local blockchain to generate the snapshots
-// from.
 func (c *Clique) verifySeal(snap *Snapshot, header *types.Header, parents []*types.Header) error {
 	// Verifying the genesis block is not supported
 	number := header.Number.Uint64()
@@ -750,13 +781,13 @@ func (c *Clique) verifySealPoS(snap *Snapshot, header *types.Header, parents []*
 	}
 	return nil
 }
-
 // Prepare implements consensus.Engine, preparing all the consensus fields of the
 // header for running the transactions on top.
 func (c *Clique) Prepare(chain consensus.ChainHeaderReader, header *types.Header) error {
 	if c.contractClient != nil {
 		c.contractClient.SetBKCValidatorAddress(c.getValidatorContract(header))
 	}
+	number := header.Number.Uint64()
 	// Pre-Erawan: zero the Coinbase so a vote can be placed there.
 	// Post-Erawan: leave Coinbase as-is (it carries the fee recipient); votes go into MixDigest.
 	// Post-Chaophraya: Coinbase is the validator/signer address.
@@ -770,7 +801,6 @@ func (c *Clique) Prepare(chain consensus.ChainHeaderReader, header *types.Header
 	}
 	header.Nonce = types.BlockNonce{}
 
-	number := header.Number.Uint64()
 	// Assemble the voting snapshot to check which votes make sense
 	snap, err := c.snapshot(chain, number-1, header.ParentHash, nil)
 	if err != nil {
@@ -973,6 +1003,13 @@ func (c *Clique) Finalize(chain consensus.ChainHeaderReader, header *types.Heade
 		}
 	}
 
+	if c.config.IsLondon(header.Number) && header.Number.Cmp(c.config.LondonBlock) == 0 {
+		if err := c.applyLondonHardfork(header, statedb, snap.SystemContracts.StakeManager); err != nil {
+			log.Error("Finalize: applyLondonHardfork failed", "err", err)
+			return
+		}
+	}
+
 	if chain.Config().ChaophrayaBlock.Cmp(header.Number) == 0 {
 		log.Info("⭐️ POS Started", "number", header.Number, "validatorContract", validatorContract)
 	}
@@ -1053,6 +1090,12 @@ func (c *Clique) FinalizeAndAssemble(ctx context.Context, chain consensus.ChainH
 	if c.config.IsLausanne(header.Number) && header.Number.Cmp(c.config.LausanneBlock) == 0 {
 		err := c.applyLausanneHardfork(header, statedb, snap.SystemContracts.StakeManager, snap.SystemContracts.SlashManager)
 		if err != nil {
+			return nil, err
+		}
+	}
+
+	if c.config.IsLondon(header.Number) && header.Number.Cmp(c.config.LondonBlock) == 0 {
+		if err := c.applyLondonHardfork(header, statedb, snap.SystemContracts.StakeManager); err != nil {
 			return nil, err
 		}
 	}
@@ -1237,9 +1280,75 @@ func (c *Clique) applyBaselHardfork(header *types.Header, state *state.StateDB, 
 	return nextValidatorId, superNodeAddress, nil
 }
 
+func (c *Clique) applyLondonHardfork(header *types.Header, state *state.StateDB, stakeManager common.Address) error {
+	params := london.LondonParams{
+		StakeManager: stakeManager,
+		LondonBlock:  c.config.LondonBlock,
+	}
+
+	instruction, err := london.New(params)
+	if err != nil {
+		return fmt.Errorf("failed to create london instruction: %v", err)
+	}
+	hardfork.ApplyHardfork(state, instruction)
+	log.Info("⭐️ London Started", "number", header.Number, "name", instruction.Name, "stakeManager", stakeManager)
+	return nil
+}
+
 func (c *Clique) initialSuperNode(validatorId uint64, superNodeAddress common.Address, state *state.StateDB, header *types.Header, chain ctypes.ChainContext,
 	txs *[]*types.Transaction, receipts *[]*types.Receipt, receivedTxs *[]*types.Transaction, usedGas *uint64, mining bool, snap *Snapshot) error {
 	return c.contractClient.InitialSuperNode(snap.SystemContracts.StakeManager, validatorId, superNodeAddress, state, header, chain, txs, receipts, receivedTxs, usedGas, mining)
+}
+
+// EIP1559Config reads the on-chain EIP-1559 parameters from the StakeManagerV4
+// contract via eth_call. It satisfies the consensus.EIP1559Config interface,
+// letting the miner fetch fresh values before building a new header instead of
+// relying on chain.Config() mutations from the (one-block-lagged) verify path.
+func (c *Clique) EIP1559Config(chain consensus.ChainHeaderReader, parent *types.Header) (*consensus.EIP1559Params, error) {
+	number := parent.Number.Uint64()
+	snap, err := c.snapshot(chain, number, parent.Hash(), nil)
+	if err != nil {
+		return nil, err
+	}
+	cfg := eip1559.DefaultEIP1559Config()
+	stakeManager := snap.SystemContracts.StakeManager
+	if stakeManager == (common.Address{}) || c.contractClient == nil {
+		return &consensus.EIP1559Params{
+			ElasticityMultiplier:     cfg.ElasticityMultiplier,
+			BaseFee:                  cfg.BaseFee,
+			BaseFeeChangeDenominator: cfg.BaseFeeChangeDenominator,
+		}, nil
+	}
+
+	ctx := context.Background()
+	if elasticity, err := c.contractClient.GetActiveElasticityMultiplier(ctx, parent, stakeManager); err == nil && elasticity != nil && elasticity.Sign() > 0 {
+		cfg.ElasticityMultiplier = elasticity.Uint64()
+	}
+	if minFee, err := c.contractClient.GetActiveBaseFee(ctx, parent, stakeManager); err == nil && minFee != nil && minFee.Sign() > 0 {
+		cfg.BaseFee = minFee
+	}
+	if denom, err := c.contractClient.GetActiveBaseFeeChangeDenominator(ctx, parent, stakeManager); err == nil && denom != nil && denom.Sign() > 0 {
+		cfg.BaseFeeChangeDenominator = denom.Uint64()
+	}
+
+	// Safety: elasticity must be at least 1 to avoid division by zero.
+	if cfg.ElasticityMultiplier == 0 {
+		cfg.ElasticityMultiplier = params.ElasticityMultiplier
+	}
+
+	var prevElasticity uint64
+	if grandparent := chain.GetHeader(parent.ParentHash, number-1); grandparent != nil {
+		if elasticity, err := c.contractClient.GetActiveElasticityMultiplier(ctx, grandparent, stakeManager); err == nil && elasticity != nil && elasticity.Sign() > 0 {
+			prevElasticity = elasticity.Uint64()
+		}
+	}
+
+	return &consensus.EIP1559Params{
+		ElasticityMultiplier:         cfg.ElasticityMultiplier,
+		PreviousElasticityMultiplier: prevElasticity,
+		BaseFee:                      cfg.BaseFee,
+		BaseFeeChangeDenominator:     cfg.BaseFeeChangeDenominator,
+	}, nil
 }
 
 // SetEthAPI injects the EthAPI so the engine can fetch block headers for validator selection.
@@ -1272,6 +1381,7 @@ func (c *Clique) Seal(chain consensus.ChainHeaderReader, block *types.Block, res
 
 	// Sealing the genesis block is not supported
 	number := header.Number.Uint64()
+
 	if number == 0 {
 		return errUnknownBlock
 	}
@@ -1355,10 +1465,12 @@ func (c *Clique) Seal(chain consensus.ChainHeaderReader, block *types.Block, res
 	if err != nil {
 		return err
 	}
+
 	copy(header.Extra[len(header.Extra)-extraSeal:], sighash)
 
 	// Wait until sealing is terminated or delay timeout
 	log.Trace("Waiting for slot to sign and propagate", "delay", common.PrettyDuration(delay))
+
 	go func() {
 		select {
 		case <-stop:
@@ -1392,7 +1504,7 @@ func (c *Clique) Seal(chain consensus.ChainHeaderReader, block *types.Block, res
 }
 
 // CalcDifficulty is the difficulty adjustment algorithm. It returns the difficulty
-// that a new block should have:
+// that a new block should have:“
 // * DIFF_NOTURN(2) if BLOCK_NUMBER % SIGNER_COUNT != SIGNER_INDEX
 // * DIFF_INTURN(1) if BLOCK_NUMBER % SIGNER_COUNT == SIGNER_INDEX
 func (c *Clique) CalcDifficulty(chain consensus.ChainHeaderReader, time uint64, parent *types.Header) *big.Int {

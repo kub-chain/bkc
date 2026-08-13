@@ -65,6 +65,8 @@ type logMarshaling struct {
 	Index          hexutil.Uint
 }
 
+//go:generate go run ../../rlp/rlpgen -type rlpLog -out gen_log_rlp.go
+
 // EthTransferLog creates and ETH transfer log according to EIP-7708.
 // Specification: https://eips.ethereum.org/EIPS/eip-7708
 func EthTransferLog(from, to common.Address, amount *uint256.Int) *Log {

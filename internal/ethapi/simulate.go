@@ -159,6 +159,12 @@ func (m *simChainHeadReader) GetHeaderByHash(hash common.Hash) *types.Header {
 	return header
 }
 
+// GetTd shadows the promoted Backend.GetTd(ctx, hash) with the shape
+// consensus.ChainHeaderReader expects.
+func (m *simChainHeadReader) GetTd(hash common.Hash, number uint64) *big.Int {
+	return m.Backend.GetTd(m.Context, hash)
+}
+
 // gasBudget tracks the remaining gas allowed across all simulated blocks.
 // It enforces the RPC-level gas cap to prevent DoS.
 type gasBudget struct {
@@ -640,4 +646,8 @@ func (b *simBackend) HeaderByHash(ctx context.Context, hash common.Hash) (*types
 
 func (b *simBackend) CurrentHeader() *types.Header {
 	return b.b.CurrentHeader()
+}
+
+func (b *simBackend) GetTd(ctx context.Context, hash common.Hash) *big.Int {
+	return b.b.GetTd(ctx, hash)
 }

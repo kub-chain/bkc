@@ -19,6 +19,7 @@ package core
 import (
 	"errors"
 	"fmt"
+	"math/big"
 	"sync/atomic"
 	"time"
 
@@ -407,6 +408,11 @@ func (hc *HeaderChain) GetHeaderByHash(hash common.Hash) *types.Header {
 		return nil
 	}
 	return hc.GetHeader(hash, number)
+}
+
+// GetTd retrieves the total difficulty from the database by hash and number.
+func (hc *HeaderChain) GetTd(hash common.Hash, number uint64) *big.Int {
+	return rawdb.ReadTd(hc.chainDb, hash, number)
 }
 
 // HasHeader checks if a block header is present in the database or not.

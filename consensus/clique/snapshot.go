@@ -39,9 +39,10 @@ import (
 // Vote represents a single vote that an authorized signer made to modify the
 // list of authorizations.
 type Vote struct {
-	Signer    common.Address `json:"signer"`    // Authorized signer that cast this vote
-	Block     uint64         `json:"block"`     // Block number the vote was cast in (expire old votes)
-	Address   common.Address `json:"address"`   // Account being voted on to change its authorization
+	Signer    common.Address `json:"signer"`  // Authorized signer that cast this vote
+	Block     uint64         `json:"block"`   // Block number the vote was cast in (expire old votes)
+	Address   common.Address `json:"address"` // Account being voted on to change its authorization
+	Type      uint16         `json:"type"`
 	Authorize bool           `json:"authorize"` // Whether to authorize or deauthorize the voted account
 }
 
@@ -83,9 +84,11 @@ func newSnapshot(config *params.ChainConfig, sigcache *sigLRU, number uint64, ha
 		Recents:    make(map[uint64]common.Address),
 		Tally:      make(map[common.Address]Tally),
 	}
+
 	for _, signer := range signers {
 		snap.Signers[signer] = struct{}{}
 	}
+
 	return snap
 }
 
@@ -383,16 +386,16 @@ func (s *Snapshot) apply(chainConfig *params.ChainConfig, headers []*types.Heade
 
 		// If we're taking too much time (ecrecover), notify the user once a while
 		if time.Since(logged) > 8*time.Second {
-			log.Info("Reconstructing voting history", "processed", i, "total", len(headers), "elapsed", common.PrettyDuration(time.Since(start)))
+			log.Debug("Reconstructing voting history", "processed", i, "total", len(headers), "elapsed", common.PrettyDuration(time.Since(start)))
 			logged = time.Now()
 		}
 	}
+
 	if time.Since(start) > 8*time.Second {
-		log.Info("Reconstructed voting history", "processed", len(headers), "elapsed", common.PrettyDuration(time.Since(start)))
+		log.Debug("Reconstructed voting history", "processed", len(headers), "elapsed", common.PrettyDuration(time.Since(start)))
 	}
 	snap.Number += uint64(len(headers))
 	snap.Hash = headers[len(headers)-1].Hash()
-
 	return snap, nil
 }
 

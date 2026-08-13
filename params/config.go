@@ -56,6 +56,7 @@ var (
 		ConstantinopleBlock:     big.NewInt(7_280_000),
 		PetersburgBlock:         big.NewInt(7_280_000),
 		IstanbulBlock:           big.NewInt(9_069_000),
+		ErawanBlock:             big.NewInt(9_100_000),
 		MuirGlacierBlock:        big.NewInt(9_200_000),
 		BerlinBlock:             big.NewInt(12_244_000),
 		LondonBlock:             big.NewInt(12_965_000),
@@ -91,6 +92,7 @@ var (
 		ConstantinopleBlock:     big.NewInt(0),
 		PetersburgBlock:         big.NewInt(0),
 		IstanbulBlock:           big.NewInt(0),
+		ErawanBlock:             big.NewInt(7_000_000),
 		MuirGlacierBlock:        nil,
 		BerlinBlock:             big.NewInt(0),
 		LondonBlock:             big.NewInt(0),
@@ -513,6 +515,14 @@ type BaselConfig struct {
 	SuperNodeOwner common.Address `json:"superNodeOwner,omitempty"` // SuperNode owner address
 }
 
+// CheckpointOracleConfig represents a set of checkpoint contract(which acts as an oracle)
+// config which used for light client checkpoint syncing.
+type CheckpointOracleConfig struct {
+	Address   common.Address   `json:"address"`
+	Signers   []common.Address `json:"signers"`
+	Threshold uint64           `json:"threshold"`
+}
+
 // ChainConfig is the core config which determines the blockchain settings.
 //
 // ChainConfig is stored in the database on a per block basis. This means
@@ -587,6 +597,12 @@ type ChainConfig struct {
 	Ethash             *EthashConfig       `json:"ethash,omitempty"`
 	Clique             *CliqueConfig       `json:"clique,omitempty"`
 	BlobScheduleConfig *BlobScheduleConfig `json:"blobSchedule,omitempty"`
+
+	//KIP-1559 Config
+	BaseFee                      *big.Int `json:"baseFee,omitempty"`
+	ElasticityMultiplier         uint64   `json:"elasticityMultiplier,omitempty"`
+	BaseFeeChangeDenominator     uint64   `json:"baseFeeChangeDenominator,omitempty"`
+	PreviousElasticityMultiplier uint64   `json:"-"` // transient: effective value one block earlier, for gasLimit rescale detection
 }
 
 // EthashConfig is the consensus engine configs for proof-of-work based sealing.
@@ -710,6 +726,7 @@ func (c *ChainConfig) Description() string {
 	if network == "" {
 		network = "unknown"
 	}
+	//TODO: Add a banner for the BKC network
 	banner += fmt.Sprintf("Chain ID:  %v (%s)\n", c.ChainID, network)
 	banner += "Consensus: Clique (proof-of-authority)\n"
 	banner += "\n"
@@ -1284,16 +1301,6 @@ func (c *ChainConfig) checkCompatible(newcfg *ChainConfig, headNumber *big.Int, 
 		return newTimestampCompatError("Amsterdam fork timestamp", c.AmsterdamTime, newcfg.AmsterdamTime)
 	}
 	return nil
-}
-
-// BaseFeeChangeDenominator bounds the amount the base fee can change between blocks.
-func (c *ChainConfig) BaseFeeChangeDenominator() uint64 {
-	return DefaultBaseFeeChangeDenominator
-}
-
-// ElasticityMultiplier bounds the maximum gas limit an EIP-1559 block may have.
-func (c *ChainConfig) ElasticityMultiplier() uint64 {
-	return DefaultElasticityMultiplier
 }
 
 // LatestFork returns the latest time-based fork that would be active for the given time.

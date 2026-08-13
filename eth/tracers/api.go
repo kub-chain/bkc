@@ -86,6 +86,7 @@ type Backend interface {
 	ChainDb() ethdb.Database
 	StateAtBlock(ctx context.Context, block *types.Block, base *state.StateDB, readOnly bool, preferDisk bool) (*state.StateDB, StateReleaseFunc, error)
 	StateAtTransaction(ctx context.Context, block *types.Block, txIndex int) (*types.Transaction, vm.BlockContext, *state.StateDB, StateReleaseFunc, error)
+	GetTd(ctx context.Context, hash common.Hash) *big.Int
 }
 
 // API is the collection of tracing APIs exposed over the private debugging endpoint.

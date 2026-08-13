@@ -1,3 +1,4 @@
+
 // Copyright (c) 2013 Kyle Isom <kyle@tyrfingr.is>
 // Copyright (c) 2012 The Go Authors. All rights reserved.
 //

@@ -37,6 +37,8 @@ import (
 
 // Backend wraps all methods required for mining. Only full node is capable
 // to offer all the functions here.
+// Backend wraps all methods required for mining. Only full node is capable
+// to offer all the functions here.
 type Backend interface {
 	BlockChain() *core.BlockChain
 	TxPool() *txpool.TxPool
@@ -248,7 +250,10 @@ func (miner *Miner) SetEtherbase(addr common.Address) {
 	miner.SetCoinbase(addr)
 }
 
-// GetCoinbase returns the currently configured coinbase address.
+// SetGasCeil sets the gaslimit to strive for when mining blocks post 1559.
+// For pre-1559 blocks, it sets the ceiling.
+
+
 func (miner *Miner) GetCoinbase() common.Address {
 	return miner.worker.getCoinbase()
 }

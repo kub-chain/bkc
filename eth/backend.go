@@ -417,7 +417,7 @@ func (s *Ethereum) APIs() []rpc.API {
 	apis := ethapi.GetAPIs(s.APIBackend)
 
 	// Append all the local APIs and return
-	return append(apis, []rpc.API{
+	apis = append(apis, []rpc.API{
 		{
 			Namespace: "miner",
 			Service:   NewMinerAPI(s),
@@ -436,11 +436,15 @@ func (s *Ethereum) APIs() []rpc.API {
 		}, {
 			Namespace: "net",
 			Service:   s.netRPCService,
-		}, {
-			Namespace: "clique",
-			Service:   clique.NewAPI(s.blockchain, s.engine.(*clique.Clique)),
 		},
 	}...)
+	if cliqueEngine, ok := s.engine.(*clique.Clique); ok {
+		apis = append(apis, rpc.API{
+			Namespace: "clique",
+			Service:   clique.NewAPI(s.blockchain, cliqueEngine),
+		})
+	}
+	return apis
 }
 
 func (s *Ethereum) ResetWithGenesisBlock(gb *types.Block) {

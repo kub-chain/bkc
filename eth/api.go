@@ -45,7 +45,7 @@ func (api *EthereumAPI) Coinbase() (common.Address, error) {
 	return api.Etherbase()
 }
 
-// SealerAddress is the address used for signing Clique blocks.
+// SealerAddress is the address that is used for sealing blocks
 func (api *EthereumAPI) SealerAddress() (common.Address, error) {
 	return api.e.SealerAddress()
 }

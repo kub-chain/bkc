@@ -21,11 +21,13 @@ import (
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus/clique/mock"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/params"
+	"github.com/golang/mock/gomock"
 )
 
 // This test case is a repro of an annoying bug that took us forever to catch.
@@ -35,6 +37,13 @@ import (
 // The bug was that processing the block *prior* to an empty one **also
 // completes** the empty one, ending up in a known-block error.
 func TestReimportMirroredState(t *testing.T) {
+	t.Helper()
+
+	mockCtl := gomock.NewController(t)
+	defer mockCtl.Finish()
+
+	mockContractClient := mock.NewMockContractClient(mockCtl)
+	mockContractClient.EXPECT().SetSigner(gomock.Any()).Times(1)
 	// Initialize a Clique chain with a single signer
 	var (
 		db     = rawdb.NewMemoryDatabase()

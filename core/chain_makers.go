@@ -243,7 +243,7 @@ func (b *BlockGen) AddUncle(h *types.Header) {
 	if b.cm.config.IsLondon(h.Number) {
 		h.BaseFee = eip1559.CalcBaseFee(b.cm.config, parent)
 		if !b.cm.config.IsLondon(parent.Number) {
-			parentGasLimit := parent.GasLimit * b.cm.config.ElasticityMultiplier()
+			parentGasLimit := parent.GasLimit * eip1559.ElasticityMultiplier(b.cm.config)
 			h.GasLimit = CalcGasLimit(parentGasLimit, parentGasLimit)
 		}
 	}
@@ -509,7 +509,7 @@ func (cm *chainMaker) makeHeader(parent *types.Block, state *state.StateDB, engi
 	if cm.config.IsLondon(header.Number) {
 		header.BaseFee = eip1559.CalcBaseFee(cm.config, parentHeader)
 		if !cm.config.IsLondon(parent.Number()) {
-			parentGasLimit := parent.GasLimit() * cm.config.ElasticityMultiplier()
+			parentGasLimit := parent.GasLimit() * eip1559.ElasticityMultiplier(cm.config)
 			header.GasLimit = CalcGasLimit(parentGasLimit, parentGasLimit)
 		}
 	}
@@ -628,6 +628,12 @@ func (cm *chainMaker) GetHeaderByHash(hash common.Hash) *types.Header {
 		return nil
 	}
 	return b.Header()
+}
+
+// GetTd retrieves the total difficulty from the database by hash and number.
+// chainMaker doesn't persist TD; it's test infrastructure only.
+func (cm *chainMaker) GetTd(hash common.Hash, number uint64) *big.Int {
+	return nil
 }
 
 func (cm *chainMaker) GetHeader(hash common.Hash, number uint64) *types.Header {

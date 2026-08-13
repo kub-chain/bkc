@@ -52,6 +52,9 @@ type ChainHeaderReader interface {
 
 	// GetHeaderByHash retrieves a block header from the database by its hash.
 	GetHeaderByHash(hash common.Hash) *types.Header
+
+	// GetTd retrieves the total difficulty from the database by hash and number.
+	GetTd(hash common.Hash, number uint64) *big.Int
 }
 
 // ChainReader defines a small collection of methods needed to access the local
@@ -134,4 +137,19 @@ type PoSA interface {
 
 	// IsInturn reports whether the given signer should produce the current header in-turn.
 	IsInturn(chain ChainHeaderReader, header *types.Header, signer common.Address) bool
+}
+
+// EIP1559Params carries the on-chain configurable EIP-1559 parameters.
+type EIP1559Params struct {
+	ElasticityMultiplier         uint64
+	PreviousElasticityMultiplier uint64 // effective value as of parent's own parent; 0 = unknown/unchanged
+	BaseFee                      *big.Int
+	BaseFeeChangeDenominator     uint64
+}
+
+// EIP1559Config is implemented by consensus engines that source their EIP-1559
+// parameters from on-chain governance (e.g. the StakeManagerV4 contract)
+// instead of hardcoded chain-config constants.
+type EIP1559Config interface {
+	EIP1559Config(chain ChainHeaderReader, parent *types.Header) (*EIP1559Params, error)
 }

@@ -467,17 +467,17 @@ func decodeStorageKey(s string) (h common.Hash, inputLength int, err error) {
 	return common.BytesToHash(b), len(b), nil
 }
 
-// GetHeaderByNumber returns the requested canonical block header.
-//   - When number is -1 the chain pending header is returned.
-//   - When number is -2 the chain latest header is returned.
-//   - When number is -3 the chain finalized header is returned.
-//   - When number is -4 the chain safe header is returned.
 // GetHeaderTypeByNumber returns the raw header for the given block number.
 // Used by the clique PoSA engine to fetch the seed block for validator selection.
 func (api *BlockChainAPI) GetHeaderTypeByNumber(ctx context.Context, number rpc.BlockNumber) (*types.Header, error) {
 	return api.b.HeaderByNumber(ctx, number)
 }
 
+// GetHeaderByNumber returns the requested canonical block header.
+//   - When number is -1 the chain pending header is returned.
+//   - When number is -2 the chain latest header is returned.
+//   - When number is -3 the chain finalized header is returned.
+//   - When number is -4 the chain safe header is returned.
 func (api *BlockChainAPI) GetHeaderByNumber(ctx context.Context, number rpc.BlockNumber) (map[string]interface{}, error) {
 	header, err := api.b.HeaderByNumber(ctx, number)
 	if header != nil && err == nil {
@@ -695,6 +695,7 @@ type ChainContextBackend interface {
 	HeaderByHash(context.Context, common.Hash) (*types.Header, error)
 	CurrentHeader() *types.Header
 	ChainConfig() *params.ChainConfig
+	GetTd(context.Context, common.Hash) *big.Int
 }
 
 // ChainContext is an implementation of core.ChainContext. It's main use-case
@@ -739,6 +740,10 @@ func (context *ChainContext) GetHeaderByNumber(number uint64) *types.Header {
 func (context *ChainContext) GetHeaderByHash(hash common.Hash) *types.Header {
 	header, _ := context.b.HeaderByHash(context.ctx, hash)
 	return header
+}
+
+func (context *ChainContext) GetTd(hash common.Hash, number uint64) *big.Int {
+	return context.b.GetTd(context.ctx, hash)
 }
 
 func doCall(ctx context.Context, b Backend, args TransactionArgs, state *state.StateDB, header *types.Header, overrides *override.StateOverride, blockOverrides *override.BlockOverrides, timeout time.Duration, globalGasCap uint64) (*core.ExecutionResult, error) {

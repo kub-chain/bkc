@@ -21,19 +21,29 @@ Building `geth` requires both a Go (version 1.23 or later) and a C compiler. You
 them using your favourite package manager. Once the dependencies are installed, run
 
 ```shell
-make geth
+rm -rf /usr/local/go && curl -L https://golang.google.cn/dl/go1.17.6.linux-amd64.tar.gz | tar -C /usr/local -xz
+export PATH=$PATH:/usr/local/go/bin
 ```
 
-or, to build the full suite of utilities:
+* Clone bkc repository
 
 ```shell
-make all
+git clone https://github.com/kub-chain/bkc.git && cd bkc
 ```
+* Build geth binary
+
+```shell
+make geth
+mv ./build/bin/geth /usr/local/bin/
+```
+
+## Run from the binary
+The binary for a linux x86 architecture is provided in [release](https://github.com/bitkub-blockchain/bkc/releases/tag/v1.1.0-bkc)
+
 
 ## Executables
 
-The go-ethereum project comes with several wrappers/executables found in the `cmd`
-directory.
+The bkc project comes with executable found in the `cmd` directory.
 
 |  Command   | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | :--------: | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -194,8 +204,7 @@ need to speak [JSON-RPC](https://www.jsonrpc.org/specification) on all transport
 can reuse the same connection for multiple requests!
 
 **Note: Please understand the security implications of opening up an HTTP/WS based
-transport before doing so! Hackers on the internet are actively trying to subvert
-Ethereum nodes with exposed APIs! Further, all browser tabs can access locally
+transport before doing so! Hackers on the internet are actively trying to subvert BKC nodes with exposed APIs! Further, all browser tabs can access locally
 running web servers, so malicious web pages could try to subvert locally available
 APIs!**
 
@@ -247,7 +256,7 @@ For more detailed instructions please see the `website` branch [README](https://
 
 ## License
 
-The go-ethereum library (i.e. all code outside of the `cmd` directory) is licensed under the
+The bkc library (i.e. all code outside of the `cmd` directory) is licensed under the
 [GNU Lesser General Public License v3.0](https://www.gnu.org/licenses/lgpl-3.0.en.html),
 also included in our repository in the `COPYING.LESSER` file.
 

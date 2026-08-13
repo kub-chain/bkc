@@ -61,6 +61,7 @@ const (
 	minRecommitInterval = 1 * time.Second
 
 	// maxRecommitInterval is the maximum time interval to recreate the sealing block with
+	// maxRecommitInterval is the maximum time interval to recreate the sealing block with
 	// any newly arrived transactions.
 	maxRecommitInterval = 15 * time.Second
 
@@ -1060,9 +1061,26 @@ func (miner *Miner) prepareWork(ctx context.Context, genParams *generateParams, 
 	}
 	// Set baseFee and GasLimit if we are on an EIP-1559 chain
 	if miner.chainConfig.IsLondon(header.Number) {
+		var prevElasticity uint64
+		if config, ok := miner.engine.(consensus.EIP1559Config); ok {
+			if p, err := config.EIP1559Config(miner.chain, parent); err == nil {
+				miner.chainConfig.ElasticityMultiplier = p.ElasticityMultiplier
+				miner.chainConfig.BaseFee = p.BaseFee
+				miner.chainConfig.BaseFeeChangeDenominator = p.BaseFeeChangeDenominator
+				prevElasticity = p.PreviousElasticityMultiplier
+			}
+		}
 		header.BaseFee = eip1559.CalcBaseFee(miner.chainConfig, parent)
 		if !miner.chainConfig.IsLondon(parent.Number) {
-			parentGasLimit := parent.GasLimit * miner.chainConfig.ElasticityMultiplier()
+			// Fork activation: gasLimit didn't represent "2x target" yet, so
+			// rescale by the new elasticity outright to keep target continuous.
+			parentGasLimit := parent.GasLimit * eip1559.ElasticityMultiplier(miner.chainConfig)
+			header.GasLimit = core.CalcGasLimit(parentGasLimit, miner.config.GasCeil)
+		} else if prevElasticity != 0 && prevElasticity != miner.chainConfig.ElasticityMultiplier {
+			// Elasticity changed via governance after London was already active:
+			// rescale gasLimit by the ratio of new/old so the target stays
+			// continuous across the change, same reasoning as fork activation.
+			parentGasLimit := parent.GasLimit * miner.chainConfig.ElasticityMultiplier / prevElasticity
 			header.GasLimit = core.CalcGasLimit(parentGasLimit, miner.config.GasCeil)
 		}
 	}

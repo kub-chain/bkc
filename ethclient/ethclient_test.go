@@ -186,6 +186,9 @@ func TestEthClient(t *testing.T) {
 		"AtFunctions": {
 			func(t *testing.T) { testAtFunctions(t, client) },
 		},
+		// "AtFunctions": {
+		// 	func(t *testing.T) { testAtFunctions(t, client) },
+		// },
 		"TransactionSender": {
 			func(t *testing.T) { testTransactionSender(t, client) },
 		},

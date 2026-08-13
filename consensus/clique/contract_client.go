@@ -80,4 +80,31 @@ type ContractClient interface {
 	// Call for initial super node
 	InitialSuperNode(stakeManager common.Address, validatorId uint64, superNodeAddress common.Address, state *state.StateDB, header *types.Header, chain ctypes.ChainContext,
 		txs *[]*types.Transaction, receipts *[]*types.Receipt, receivedTxs *[]*types.Transaction, usedGas *uint64, mining bool) error
+
+	// Call for EIP-1559 elasticity multiplier
+	GetElasticityMultiplier(ctx context.Context, header *types.Header, stakeManager common.Address) (*big.Int, error)
+
+	// Call for EIP-1559 elasticity multiplier, resolved against its schedule
+	GetActiveElasticityMultiplier(ctx context.Context, header *types.Header, stakeManager common.Address) (*big.Int, error)
+
+	// Call for EIP-1559 base fee
+	GetActiveBaseFee(ctx context.Context, header *types.Header, stakeManager common.Address) (*big.Int, error)
+
+	// Call for EIP-1559 base fee change denominator
+	GetBaseFeeChangeDenominator(ctx context.Context, header *types.Header, stakeManager common.Address) (*big.Int, error)
+
+	// Call for EIP-1559 base fee change denominator, resolved against its schedule
+	GetActiveBaseFeeChangeDenominator(ctx context.Context, header *types.Header, stakeManager common.Address) (*big.Int, error)
+
+	// Call for burn ratio
+	GetBurnRatio(ctx context.Context, header *types.Header, stakeManager common.Address) (*big.Int, error)
+
+	// Call for active burn ratio
+	GetActiveBurnRatio(ctx context.Context, header *types.Header, stakeManager common.Address) (*big.Int, error)
+
+	// Call for burn cap
+	GetBurnCap(ctx context.Context, header *types.Header, stakeManager common.Address) (*big.Int, error)
+
+	// Call for total burned
+	GetTotalBurned(ctx context.Context, header *types.Header, stakeManager common.Address) (*big.Int, error)
 }

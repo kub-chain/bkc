@@ -146,6 +146,10 @@ func (b *testBackend) CurrentHeader() *types.Header {
 	return b.chain.CurrentHeader()
 }
 
+func (b *testBackend) GetTd(ctx context.Context, hash common.Hash) *big.Int {
+	return b.chain.GetTd(hash, b.chain.GetBlockByHash(hash).NumberU64())
+}
+
 // teardown releases the associated resources.
 func (b *testBackend) teardown() {
 	b.chain.Stop()
