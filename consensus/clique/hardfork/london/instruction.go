@@ -27,7 +27,7 @@ func New(params LondonParams) (hardfork.HardForkInstruction, error) {
 	instruction.Code[params.StakeManager] = StakeManagerV4ByteCode
 
 	burnCap := big.NewInt(0)                  // default burnCap: 0 = unlimited burning
-	elasticityMultiplier := big.NewInt(2)     // default ElasticityMultiplier
+	elasticityMultiplier := big.NewInt(1)     // default ElasticityMultiplier
 	baseFee := big.NewInt(30000000000)        // default InitialBaseFee (30 Gwei)
 	burnRatio := big.NewInt(150)              // default burnRatio (15.0%)
 	baseFeeChangeDenominator := big.NewInt(100) // default BaseFeeChangeDenominator (max ~1% change/block)
