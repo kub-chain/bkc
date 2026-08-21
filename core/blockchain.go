@@ -111,6 +111,7 @@ var (
 	blockPrefetchTxsValidMeter   = metrics.NewRegisteredMeter("chain/prefetch/txs/valid", nil)
 
 	errInsertionInterrupted = errors.New("insertion is interrupted")
+	errSideChainReceipts    = errors.New("side blocks can't be accepted as ancient chain data")
 	errChainStopped         = errors.New("blockchain is stopped")
 	errInvalidOldChain      = errors.New("invalid old chain")
 	errInvalidNewChain      = errors.New("invalid new chain")
@@ -327,6 +328,7 @@ type BlockChain struct {
 	txIndexer     *txIndexer                       // Transaction indexer, might be nil if not enabled
 
 	hc               *HeaderChain
+	forker           *ForkChoice // TD-based fork chooser; see core/forkchoice.go
 	rmLogsFeed       event.Feed
 	chainFeed        event.Feed
 	chainHeadFeed    event.Feed
@@ -428,6 +430,11 @@ func NewBlockChain(db ethdb.Database, genesis *Genesis, engine consensus.Engine,
 	if err != nil {
 		return nil, err
 	}
+	// Restore the pre-merge TD fork chooser: these chains have no consensus layer
+	// to pick a head for them. preserve is nil on purpose — v1.13 disabled it for
+	// clique anyway (eth/backend.go shouldPreserve), because preferring locally
+	// signed blocks on a TD tie can deadlock a signer set.
+	bc.forker = NewForkChoice(bc, nil)
 	bc.flushInterval.Store(int64(cfg.TrieTimeLimit))
 	bc.validator = NewBlockValidator(chainConfig, bc)
 	bc.prefetcher = newStatePrefetcher(chainConfig, bc.hc)
@@ -1463,19 +1470,38 @@ func (bc *BlockChain) InsertReceiptChain(blockChain types.Blocks, receiptChain [
 		size  = int64(0)
 	)
 	// updateHead updates the head header and head snap block flags.
-	updateHead := func(header *types.Header) error {
+	// updateHead advances the chain markers onto the freshly written segment and
+	// reports whether it did. Fork choice is TD-based here, so the segment only
+	// wins if it outweighs what we already have — v1.13 gates the equivalent
+	// update through forker.ReorgNeeded the same way. The shape differs because in
+	// this fork the backfiller delivers headers through this path instead of
+	// through WriteHeaders, so this callback owns the head header too.
+	updateHead := func(header *types.Header) (bool, error) {
+		current := bc.CurrentSnapBlock()
+		// Genesis has nothing to weigh against, and re-importing the segment we
+		// are already on is not a fork to arbitrate — short-circuit both before
+		// consulting the chooser, whose tie-break is a coin flip.
+		if current.Number.Sign() > 0 && current.Hash() != header.Hash() {
+			reorg, err := bc.forker.ReorgNeeded(current, header)
+			if err != nil {
+				return false, err
+			}
+			if !reorg {
+				return false, nil
+			}
+		}
 		batch := bc.db.NewBatch()
 		hash := header.Hash()
 		rawdb.WriteHeadHeaderHash(batch, hash)
 		rawdb.WriteHeadFastBlockHash(batch, hash)
 		if err := batch.Write(); err != nil {
-			return err
+			return false, err
 		}
 		bc.hc.currentHeader.Store(header)
 		bc.currentSnapBlock.Store(header)
 		headHeaderGauge.Update(header.Number.Int64())
 		headFastBlockGauge.Update(header.Number.Int64())
-		return nil
+		return true, nil
 	}
 	// writeAncient writes blockchain and corresponding receipt chain into ancient store.
 	//
@@ -1525,8 +1551,16 @@ func (bc *BlockChain) InsertReceiptChain(blockChain types.Blocks, receiptChain [
 			return 0, err
 		}
 		// Update the current snap block because all block data is now present in DB.
-		if err := updateHead(blockChain[len(blockChain)-1].Header()); err != nil {
+		previousSnapBlock := bc.CurrentSnapBlock().Number.Uint64()
+		if ok, err := updateHead(blockChain[len(blockChain)-1].Header()); err != nil {
 			return 0, err
+		} else if !ok {
+			// We end up here if the header chain has reorg'ed, and the blocks/receipts
+			// don't match the canonical chain.
+			if _, err := bc.db.TruncateHead(previousSnapBlock + 1); err != nil {
+				log.Error("Can't truncate ancient store after failed insert", "err", err)
+			}
+			return 0, errSideChainReceipts
 		}
 		stats.processed += int32(len(blockChain))
 		return 0, nil
@@ -1599,7 +1633,7 @@ func (bc *BlockChain) InsertReceiptChain(blockChain types.Blocks, receiptChain [
 				return 0, err
 			}
 		}
-		if err := updateHead(blockChain[len(blockChain)-1].Header()); err != nil {
+		if _, err := updateHead(blockChain[len(blockChain)-1].Header()); err != nil {
 			return 0, err
 		}
 		return 0, nil
@@ -1644,11 +1678,12 @@ func (bc *BlockChain) InsertReceiptChain(blockChain types.Blocks, receiptChain [
 // writeBlockWithoutState writes only the block and its metadata to the database,
 // but does not write any state. This is used to construct competing side forks
 // up to the point where they exceed the canonical total difficulty.
-func (bc *BlockChain) writeBlockWithoutState(block *types.Block) (err error) {
+func (bc *BlockChain) writeBlockWithoutState(block *types.Block, td *big.Int) (err error) {
 	if bc.insertStopped() {
 		return errInsertionInterrupted
 	}
 	batch := bc.db.NewBatch()
+	rawdb.WriteTd(batch, block.Hash(), block.NumberU64(), td)
 	rawdb.WriteBlock(batch, block)
 	if err := batch.Write(); err != nil {
 		log.Crit("Failed to write block into disk", "err", err)
@@ -1675,6 +1710,14 @@ func (bc *BlockChain) writeBlockWithState(block *types.Block, receipts []*types.
 	if !bc.HasHeader(block.ParentHash(), block.NumberU64()-1) {
 		return consensus.ErrUnknownAncestor
 	}
+	// Calculate the total difficulty of the block
+	ptd := bc.GetTd(block.ParentHash(), block.NumberU64()-1)
+	if ptd == nil {
+		return consensus.ErrUnknownAncestor
+	}
+	// Make sure no inconsistent state is leaked during insertion
+	externTd := new(big.Int).Add(block.Difficulty(), ptd)
+
 	// Irrelevant of the canonical status, write the block itself to the database.
 	//
 	// Note all the components of block(hash->number map, header, body, receipts)
@@ -1696,15 +1739,8 @@ func (bc *BlockChain) writeBlockWithState(block *types.Block, receipts []*types.
 		defer wg.Done()
 		batch := bc.db.NewBatch()
 		defer batch.Close()
+		rawdb.WriteTd(batch, block.Hash(), block.NumberU64(), externTd)
 		rawdb.WriteBlock(batch, block)
-		// Compute and persist total difficulty. Restored from pre-merge geth so
-		// clique chains can advertise an accurate TD over eth/66 to old peers.
-		// Falls back gracefully on chains where the parent TD is missing (e.g.
-		// existing databases initialised before this restore).
-		if ptd := rawdb.ReadTd(bc.db, block.ParentHash(), block.NumberU64()-1); ptd != nil {
-			td := new(big.Int).Add(ptd, block.Difficulty())
-			rawdb.WriteTd(batch, block.Hash(), block.NumberU64(), td)
-		}
 		rawdb.WriteReceipts(batch, block.Hash(), block.NumberU64(), receipts)
 		rawdb.WritePreimages(batch, statedb.Preimages())
 		if err := batch.Write(); err != nil {
@@ -1826,7 +1862,15 @@ func (bc *BlockChain) writeBlockAndSetHead(block *types.Block, receipts []*types
 		return NonStatTy, err
 	}
 	currentBlock := bc.CurrentBlock()
-
+	reorg, err := bc.forker.ReorgNeeded(currentBlock, block.Header())
+	if err != nil {
+		return NonStatTy, err
+	}
+	if !reorg {
+		// The block is valid and now on disk, but it does not outweigh our current
+		// head, so it stays a side chain and the head is left alone.
+		return SideStatTy, nil
+	}
 	// Reorganise the chain if the parent is not the head block
 	if block.ParentHash() != currentBlock.Hash() {
 		if err := bc.reorg(currentBlock, block.Header()); err != nil {
@@ -1947,10 +1991,22 @@ func (bc *BlockChain) insertChain(ctx context.Context, chain types.Blocks, setHe
 		//   2. The block is stored as a sidechain, and is lying about it's stateroot, and passes a stateroot
 		//      from the canonical chain, which has not been verified.
 		// Skip all known blocks that are behind us.
-		current := bc.CurrentBlock()
+		var (
+			reorg   bool
+			current = bc.CurrentBlock()
+		)
 		for block != nil && bc.skipBlock(err, it) {
-			if block.NumberU64() > current.Number.Uint64() || bc.GetCanonicalHash(block.NumberU64()) != block.Hash() {
-				break
+			reorg, err = bc.forker.ReorgNeeded(current, block.Header())
+			if err != nil {
+				return nil, it.index, err
+			}
+			if reorg {
+				// Switch to import mode if the forker says the reorg is necessary
+				// and also the block is not on the canonical chain. This prevents
+				// unnecessary reorgs when re-importing known blocks.
+				if block.NumberU64() > current.Number.Uint64() || bc.GetCanonicalHash(block.NumberU64()) != block.Hash() {
+					break
+				}
 			}
 			log.Debug("Ignoring already known block", "number", block.Number(), "hash", block.Hash())
 			stats.ignored++
@@ -2428,7 +2484,10 @@ func (bc *BlockChain) ProcessBlock(ctx context.Context, parentRoot common.Hash, 
 // switch over to the new chain if the TD exceeded the current chain.
 // insertSideChain is only used pre-merge.
 func (bc *BlockChain) insertSideChain(ctx context.Context, block *types.Block, it *insertIterator, makeWitness bool) (*stateless.Witness, int, error) {
-	var current = bc.CurrentBlock()
+	var (
+		externTd *big.Int
+		current  = bc.CurrentBlock()
+	)
 
 	// The first sidechain block error is already verified to be ErrPrunedAncestor.
 	// Since we don't import them here, we expect ErrUnknownAncestor for the remaining
@@ -2441,6 +2500,11 @@ func (bc *BlockChain) insertSideChain(ctx context.Context, block *types.Block, i
 			canonical := bc.GetBlockByNumber(number)
 			if canonical != nil && canonical.Hash() == block.Hash() {
 				// Not a sidechain block, this is a re-import of a canon block which has it's state pruned
+
+				// Collect the TD of the block. Since we know it's a canon one,
+				// we can get it directly, and not (like further below) use
+				// the parent and then add the block on top
+				externTd = bc.GetTd(block.Hash(), block.NumberU64())
 				continue
 			}
 			if canonical != nil && canonical.Root() == block.Root() {
@@ -2459,9 +2523,14 @@ func (bc *BlockChain) insertSideChain(ctx context.Context, block *types.Block, i
 				return nil, it.index, errors.New("sidechain ghost-state attack")
 			}
 		}
+		if externTd == nil {
+			externTd = bc.GetTd(block.ParentHash(), block.NumberU64()-1)
+		}
+		externTd = new(big.Int).Add(externTd, block.Difficulty())
+
 		if !bc.HasBlock(block.Hash(), block.NumberU64()) {
 			start := time.Now()
-			if err := bc.writeBlockWithoutState(block); err != nil {
+			if err := bc.writeBlockWithoutState(block, externTd); err != nil {
 				return nil, it.index, err
 			}
 			log.Debug("Injected sidechain block", "number", block.Number(), "hash", block.Hash(),
@@ -2469,6 +2538,18 @@ func (bc *BlockChain) insertSideChain(ctx context.Context, block *types.Block, i
 				"txs", len(block.Transactions()), "gas", block.GasUsed(), "uncles", len(block.Uncles()),
 				"root", block.Root())
 		}
+	}
+	// At this point every sidechain block is on disk. If the fork does not
+	// outweigh our current chain, stop here: writing it down is enough, we must
+	// not regenerate state and switch onto it.
+	reorg, err := bc.forker.ReorgNeeded(current, it.previous())
+	if err != nil {
+		return nil, it.index, err
+	}
+	if !reorg {
+		localTd := bc.GetTd(current.Hash(), current.Number.Uint64())
+		log.Info("Sidechain written to disk", "start", it.first().NumberU64(), "end", it.previous().Number, "sidetd", externTd, "localtd", localTd)
+		return nil, it.index, err
 	}
 	// Gather all the sidechain hashes (full blocks may be memory heavy)
 	var (
@@ -2977,7 +3058,7 @@ func (bc *BlockChain) InsertHeaderChain(chain []*types.Header) (int, error) {
 	}
 	defer bc.chainmu.Unlock()
 
-	_, err := bc.hc.InsertHeaderChain(chain, start)
+	_, err := bc.hc.InsertHeaderChain(chain, start, bc.forker)
 	return 0, err
 }
 
@@ -3025,10 +3106,22 @@ func (bc *BlockChain) InsertHeadersBeforeCutoff(headers []*types.Header) (int, e
 	if err := bc.db.SyncAncient(); err != nil {
 		return 0, err
 	}
-	// Write hash to number mappings
+	// Write hash to number mappings, and the running total difficulty. This path
+	// has no pre-merge counterpart, but it moves currentSnapBlock forward and the
+	// snap head is what gets advertised to peers, so it has to carry a TD.
 	batch := bc.db.NewBatch()
+	td := new(big.Int)
+	if first > 0 {
+		td = rawdb.ReadTd(bc.db, headers[0].ParentHash, first-1)
+		if td == nil {
+			return 0, consensus.ErrUnknownAncestor
+		}
+		td = new(big.Int).Set(td)
+	}
 	for _, header := range headers {
 		rawdb.WriteHeaderNumber(batch, header.Hash(), header.Number.Uint64())
+		td.Add(td, header.Difficulty)
+		rawdb.WriteTd(batch, header.Hash(), header.Number.Uint64(), td)
 	}
 	// Write head header and head snap block flags
 	last := headers[len(headers)-1]
