@@ -178,6 +178,22 @@ func (p *Peer) Head() (common.Hash, *big.Int) {
 	return p.head, td
 }
 
+// AnnouncedTD returns the total difficulty the peer announced in its status
+// handshake (kept fresh via BlockRangeUpdate and block announcements). Unlike
+// Head, reading it does not imply using the peer as a fork-choice or sync
+// target; it exists so the skeleton sync can filter out peers that cannot
+// possibly serve a header request (their whole chain is below the requested
+// height).
+func (p *Peer) AnnouncedTD() *big.Int {
+	p.headLock.Lock()
+	defer p.headLock.Unlock()
+	td := new(big.Int)
+	if p.td != nil {
+		td.Set(p.td)
+	}
+	return td
+}
+
 // SetHeadTD updates only the peer's head hash and total difficulty — the
 // fork-choice fields read by Head()/peerWithHighestTD. It does not touch
 // lastRange, so it is safe to call from the eth/69+ status and BlockRangeUpdate

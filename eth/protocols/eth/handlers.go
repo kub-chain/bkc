@@ -699,6 +699,32 @@ func handleNewBlock(backend Backend, msg Decoder, peer *Peer) error {
 		log.Warn("Propagated block has invalid body", "have", hash, "exp", ann.Block.TxHash())
 		return nil
 	}
+	// A block carrying transactions cannot have an empty receipts trie: every
+	// transaction produces exactly one receipt. Rejecting it here is therefore
+	// always correct and cannot produce a false positive.
+	//
+	// This is not hypothetical. erigon 1.2.2 — currently the only client on the
+	// network that still speaks eth/66, and hence the only one that can send
+	// NewBlock at all, since eth/69 removed the message — zeroes ReceiptHash on
+	// every block it propagates, regardless of transaction count. Measured at
+	// this exact point on BKC mainnet: the header is otherwise byte-identical to
+	// the canonical block, including the 97-byte extradata seal, and the peer's
+	// own database holds the correct block. Blocks with no transactions happen to
+	// be unaffected, because an empty receipts root is the right answer for them.
+	//
+	// Without this check the malformed header reaches consensus verification,
+	// where the seal — which covers ReceiptHash — fails to ecrecover to any known
+	// validator. That surfaces as a thoroughly misleading "unauthorized signer",
+	// gets the block filed as a BAD BLOCK, and costs us the peer. Catching it
+	// here names the real defect and keeps the peer, which still serves headers
+	// and bodies correctly; the canonical block arrives via the downloader
+	// moments later.
+	if len(ann.Block.Transactions()) > 0 && ann.Block.ReceiptHash() == types.EmptyReceiptsHash {
+		log.Warn("Propagated block has empty receipts root despite carrying transactions",
+			"peer", peer.ID(), "version", peer.Version(), "number", ann.Block.NumberU64(),
+			"hash", ann.Block.Hash(), "txs", len(ann.Block.Transactions()))
+		return nil
+	}
 	ann.Block.ReceivedAt = time.Now()
 	ann.Block.ReceivedFrom = peer
 
@@ -729,16 +755,16 @@ func handleNewPooledTransactionHashes66(backend Backend, msg Decoder, peer *Peer
 	for _, hash := range *ann {
 		peer.MarkTransaction(hash)
 	}
-	// Forward via the modern packet type so the tx-fetcher path stays
-	// uniform. types/sizes are zero-length; fetchers treat that as "fetch
-	// to learn".
-	hashes := []common.Hash(*ann)
-	zeros := make([]byte, len(hashes))
-	sizes := make([]uint32, len(hashes))
+	// Forward via the modern packet type so the tx-fetcher path stays uniform.
+	// Types/Sizes are left nil rather than zero-filled: eth/66 makes no claim
+	// about either, and the tx fetcher keys "no metadata was announced" off the
+	// nil slice. Fabricating zeroes here made the fetcher validate delivered
+	// transactions against an announced size of 0 and drop the peer on every
+	// announcement it made.
 	return backend.Handle(peer, &NewPooledTransactionHashesPacket{
-		Types:  zeros,
-		Sizes:  sizes,
-		Hashes: hashes,
+		Types:  nil,
+		Sizes:  nil,
+		Hashes: []common.Hash(*ann),
 	})
 }
 

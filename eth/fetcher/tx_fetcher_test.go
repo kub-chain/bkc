@@ -1933,13 +1933,22 @@ func testTransactionFetcher(t *testing.T, tt txFetcherTest) {
 					if meta, ok := waiting[ann.hash]; !ok {
 						t.Errorf("step %d, peer %s: hash %x missing from waitslots", i, peer, ann.hash)
 					} else {
-						if meta.kind != ann.kind || meta.size != ann.size {
-							t.Errorf("step %d, peer %s, hash %x: waitslot metadata mismatch: want %v, have %v/%v", i, peer, ann.hash, meta, ann.kind, ann.size)
+						// A nil txMetadata means the announcement carried none
+						// (eth/66); assert against the zero values in that case.
+						kind, size := byte(0), uint32(0)
+						if meta.txMetadata != nil {
+							kind, size = meta.kind, meta.size
+						}
+						if kind != ann.kind || size != ann.size {
+							t.Errorf("step %d, peer %s, hash %x: waitslot metadata mismatch: want %v/%v, have %v/%v", i, peer, ann.hash, ann.kind, ann.size, kind, size)
 						}
 					}
 				}
 				for hash, meta := range waiting {
-					ann := announce{hash: hash, kind: meta.kind, size: meta.size}
+					ann := announce{hash: hash}
+					if meta.txMetadata != nil {
+						ann = announce{hash: hash, kind: meta.kind, size: meta.size}
+					}
 					if !containsAnnounce(announces, ann) {
 						t.Errorf("step %d, peer %s: announce %v extra in waitslots", i, peer, ann)
 					}
@@ -1997,13 +2006,22 @@ func testTransactionFetcher(t *testing.T, tt txFetcherTest) {
 					if meta, ok := scheduled[ann.hash]; !ok {
 						t.Errorf("step %d, peer %s: hash %x missing from announces", i, peer, ann.hash)
 					} else {
-						if meta.kind != ann.kind || meta.size != ann.size {
-							t.Errorf("step %d, peer %s, hash %x: announce metadata mismatch: want %v, have %v/%v", i, peer, ann.hash, meta, ann.kind, ann.size)
+						// A nil txMetadata means the announcement carried none
+						// (eth/66); assert against the zero values in that case.
+						kind, size := byte(0), uint32(0)
+						if meta.txMetadata != nil {
+							kind, size = meta.kind, meta.size
+						}
+						if kind != ann.kind || size != ann.size {
+							t.Errorf("step %d, peer %s, hash %x: announce metadata mismatch: want %v/%v, have %v/%v", i, peer, ann.hash, ann.kind, ann.size, kind, size)
 						}
 					}
 				}
 				for hash, meta := range scheduled {
-					ann := announce{hash: hash, kind: meta.kind, size: meta.size}
+					ann := announce{hash: hash}
+					if meta.txMetadata != nil {
+						ann = announce{hash: hash, kind: meta.kind, size: meta.size}
+					}
 					if !containsAnnounce(announces, ann) {
 						t.Errorf("step %d, peer %s: announce %x extra in announces", i, peer, hash)
 					}
@@ -2146,6 +2164,82 @@ func testTransactionFetcher(t *testing.T, tt txFetcherTest) {
 			}
 		}
 	}
+}
+
+// TestTransactionFetcherEth66AnnouncementNotValidated verifies that a peer is
+// not dropped when a delivered transaction does not match the announcement
+// metadata, in the case where there was no announcement metadata to begin with.
+//
+// eth/66 announces a flat hash list, so the protocol handler passes nil
+// types/sizes and the fetcher records a nil metadata entry. Validating a
+// delivered transaction against a fabricated zero-valued entry instead drops the
+// peer on every transaction it ever announces, since no real transaction weighs
+// 0 bytes.
+func TestTransactionFetcherEth66AnnouncementNotValidated(t *testing.T) {
+	drop := make(chan string, 4)
+	testTransactionFetcherParallel(t, txFetcherTest{
+		init: func() *TxFetcher {
+			f := newTestTxFetcher()
+			f.dropPeer = func(peer string) { drop <- peer }
+			return f
+		},
+		steps: []interface{}{
+			// Announce as the eth/66 handler does: hashes only, no metadata.
+			doTxNotify{
+				peer:   "A",
+				hashes: []common.Hash{testTxs[0].Hash()},
+				types:  nil,
+				sizes:  nil,
+			},
+			// The tracked announcement carries no metadata: nil, not a
+			// fabricated entry echoing the real transaction.
+			isWaiting(map[string][]announce{
+				"A": {{hash: testTxs[0].Hash()}},
+			}),
+			// Deliver the real transaction, whose size is nowhere near the
+			// absent announcement.
+			doTxEnqueue{peer: "A", txs: []*types.Transaction{testTxs[0]}, direct: true},
+			doFunc(func() {
+				select {
+				case peer := <-drop:
+					t.Errorf("eth/66 peer %s dropped over absent announcement metadata", peer)
+				default:
+				}
+			}),
+		},
+	})
+}
+
+// TestTransactionFetcherEth68AnnouncementValidated is the counterpart to the
+// test above: when a peer really did announce metadata, a mismatch against the
+// delivered transaction must still drop it. This guards against the eth/66
+// relaxation being applied too broadly.
+func TestTransactionFetcherEth68AnnouncementValidated(t *testing.T) {
+	drop := make(chan string, 4)
+	testTransactionFetcherParallel(t, txFetcherTest{
+		init: func() *TxFetcher {
+			f := newTestTxFetcher()
+			f.dropPeer = func(peer string) { drop <- peer }
+			return f
+		},
+		steps: []interface{}{
+			// Announce a size well outside the 8 byte wiggle-room allowance.
+			doTxNotify{
+				peer:   "A",
+				hashes: []common.Hash{testTxs[0].Hash()},
+				types:  []byte{testTxs[0].Type()},
+				sizes:  []uint32{uint32(testTxs[0].Size()) + 100},
+			},
+			doTxEnqueue{peer: "A", txs: []*types.Transaction{testTxs[0]}, direct: true},
+			doFunc(func() {
+				select {
+				case <-drop:
+				default:
+					t.Error("peer not dropped despite announced size mismatch")
+				}
+			}),
+		},
+	})
 }
 
 // containsAnnounce returns whether an announcement is contained within a slice
