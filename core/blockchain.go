@@ -126,6 +126,14 @@ const (
 	receiptsCacheLimit = 32
 	txLookupCacheLimit = 1024
 
+	// maxFutureBlocks is the number of blocks whose timestamp is ahead of the local
+	// clock that are kept around for a later import attempt.
+	maxFutureBlocks = 256
+
+	// maxTimeFutureBlocks is how far ahead of the local clock, in seconds, a block's
+	// timestamp may be for the block to be queued instead of discarded.
+	maxTimeFutureBlocks = 30
+
 	// BlockChainVersion ensures that an incompatible database forces a resync from scratch.
 	//
 	// Changelog:
@@ -352,6 +360,13 @@ type BlockChain struct {
 	receiptsCache *lru.Cache[common.Hash, []*types.Receipt] // Receipts cache with all fields derived
 	blockCache    *lru.Cache[common.Hash, *types.Block]
 
+	// futureBlocks holds blocks whose timestamp is ahead of the local clock. Clique
+	// sealers stamp a block against their own wall clock and broadcast it the moment
+	// that timestamp is reached, so a node whose clock lags by even a second sees
+	// every block as a future block. Queueing them for a retry once the clock catches
+	// up keeps ordinary clock skew from being reported as a bad block.
+	futureBlocks *lru.Cache[common.Hash, *types.Block]
+
 	// BBT: import-timing — for each peer-imported block, its p2p arrival wall-clock and
 	// validate+insert duration. Only insertChain (peer/downloader path) populates this;
 	// self-sealed blocks bypass it. The miner reads a parent's entry when sealing the
@@ -363,6 +378,9 @@ type BlockChain struct {
 
 	stopping      atomic.Bool // false if chain is running, true when stopped
 	procInterrupt atomic.Bool // interrupt signaler for block processing
+
+	quit chan struct{}  // shutdown signal for the future block processor
+	wg   sync.WaitGroup // tracks the future block processor goroutine
 
 	engine     consensus.Engine
 	validator  Validator // Block and state validator interface
@@ -418,6 +436,8 @@ func NewBlockChain(db ethdb.Database, genesis *Genesis, engine consensus.Engine,
 		bodyRLPCache:       lru.NewCache[common.Hash, rlp.RawValue](bodyCacheLimit),
 		receiptsCache:      lru.NewCache[common.Hash, []*types.Receipt](receiptsCacheLimit),
 		blockCache:         lru.NewCache[common.Hash, *types.Block](blockCacheLimit),
+		futureBlocks:       lru.NewCache[common.Hash, *types.Block](maxFutureBlocks),
+		quit:               make(chan struct{}),
 		importTimingCache:  lru.NewCache[common.Hash, importTiming](blockCacheLimit),
 		txLookupCache:      lru.NewCache[common.Hash, txLookup](txLookupCacheLimit),
 		engine:             engine,
@@ -577,6 +597,11 @@ func NewBlockChain(db ethdb.Database, genesis *Genesis, engine consensus.Engine,
 			log.Info("Failed to setup size tracker", "err", err)
 		}
 	}
+
+	// Start retrying blocks that arrived ahead of the local clock.
+	bc.wg.Add(1)
+	go bc.updateFutureBlocks()
+
 	return bc, nil
 }
 
@@ -1118,6 +1143,7 @@ func (bc *BlockChain) setHeadBeyondRoot(head uint64, time uint64, root common.Ha
 	bc.receiptsCache.Purge()
 	bc.blockCache.Purge()
 	bc.txLookupCache.Purge()
+	bc.futureBlocks.Purge()
 
 	// Clear safe block, finalized block if needed
 	headBlock := bc.CurrentBlock()
@@ -1330,6 +1356,11 @@ func (bc *BlockChain) stopWithoutSaving() {
 	if bc.stateSizer != nil {
 		bc.stateSizer.Stop()
 	}
+	// Stop the future block processor before closing the chain mutex, which it takes
+	// while re-inserting queued blocks.
+	close(bc.quit)
+	bc.wg.Wait()
+
 	// Now wait for all chain modifications to end and persistent goroutines to exit.
 	//
 	// Note: Close waits for the mutex to become available, i.e. any running chain
@@ -1837,6 +1868,8 @@ func (bc *BlockChain) writeBlockAndSetHead(block *types.Block, receipts []*types
 	// Set new head.
 	bc.writeHeadBlock(block)
 
+	bc.futureBlocks.Remove(block.Hash())
+
 	bc.chainFeed.Send(ChainEvent{
 		Header:       block.Header(),
 		Receipts:     receipts,
@@ -1855,6 +1888,62 @@ func (bc *BlockChain) writeBlockAndSetHead(block *types.Block, receipts []*types
 		bc.chainHeadFeed.Send(ChainHeadEvent{Header: block.Header()})
 	}
 	return CanonStatTy, nil
+}
+
+// addFutureBlock checks if the block is within the max allowed window to get
+// accepted for future processing, and returns an error if the block is too far
+// ahead and was not added.
+func (bc *BlockChain) addFutureBlock(block *types.Block) error {
+	max := uint64(time.Now().Unix() + maxTimeFutureBlocks)
+	if block.Time() > max {
+		return fmt.Errorf("future block timestamp %v > allowed %v", block.Time(), max)
+	}
+	if block.Difficulty().Sign() == 0 {
+		// Never add PoS blocks into the future queue
+		return nil
+	}
+	bc.futureBlocks.Add(block.Hash(), block)
+	return nil
+}
+
+// procFutureBlocks retries the import of every queued block, in ascending block
+// number order. Blocks still ahead of the local clock are simply re-queued by
+// insertChain, so they stay around until the clock catches up or they fall out
+// of the LRU.
+func (bc *BlockChain) procFutureBlocks() {
+	blocks := make([]*types.Block, 0, bc.futureBlocks.Len())
+	for _, hash := range bc.futureBlocks.Keys() {
+		if block, exist := bc.futureBlocks.Peek(hash); exist {
+			blocks = append(blocks, block)
+		}
+	}
+	if len(blocks) > 0 {
+		sort.Slice(blocks, func(i, j int) bool {
+			return blocks[i].NumberU64() < blocks[j].NumberU64()
+		})
+		// Insert one by one as chain insertion needs contiguous ancestry between blocks
+		for i := range blocks {
+			bc.InsertChain(blocks[i : i+1])
+		}
+	}
+}
+
+// updateFutureBlocks periodically retries the queued future blocks until the
+// chain is stopped.
+func (bc *BlockChain) updateFutureBlocks() {
+	defer bc.wg.Done()
+
+	futureTimer := time.NewTicker(5 * time.Second)
+	defer futureTimer.Stop()
+
+	for {
+		select {
+		case <-futureTimer.C:
+			bc.procFutureBlocks()
+		case <-bc.quit:
+			return
+		}
+	}
 }
 
 // InsertChain attempts to insert the given batch of blocks in to the canonical
@@ -1989,10 +2078,26 @@ func (bc *BlockChain) insertChain(ctx context.Context, chain types.Blocks, setHe
 			_, err := bc.recoverAncestors(ctx, block, makeWitness)
 			return nil, it.index, err
 		}
+	// First block is future, shove it (and all children) to the future queue (unknown ancestor)
+	case errors.Is(err, consensus.ErrFutureBlock) || (errors.Is(err, consensus.ErrUnknownAncestor) && bc.futureBlocks.Contains(it.first().ParentHash())):
+		for block != nil && (it.index == 0 || errors.Is(err, consensus.ErrUnknownAncestor)) {
+			log.Debug("Future block, postponing import", "number", block.Number(), "hash", block.Hash())
+			if err := bc.addFutureBlock(block); err != nil {
+				return nil, it.index, err
+			}
+			block, err = it.next()
+		}
+		stats.queued += it.processed()
+		stats.ignored += it.remaining()
+
+		// If there are any still remaining, mark as ignored
+		return nil, it.index, err
+
 	// Some other error(except ErrKnownBlock) occurred, abort.
 	// ErrKnownBlock is allowed here since some known blocks
 	// still need re-execution to generate snapshots that are missing
 	case err != nil && !errors.Is(err, ErrKnownBlock):
+		bc.futureBlocks.Remove(block.Hash())
 		stats.ignored += len(it.chain)
 		bc.reportBadBlock(block, nil, err)
 		return nil, it.index, err
@@ -2126,6 +2231,20 @@ func (bc *BlockChain) insertChain(ctx context.Context, chain types.Blocks, setHe
 		}
 	}
 
+	// Any blocks remaining here? The only ones we care about are the future ones
+	if block != nil && errors.Is(err, consensus.ErrFutureBlock) {
+		if err := bc.addFutureBlock(block); err != nil {
+			return nil, it.index, err
+		}
+		block, err = it.next()
+
+		for ; block != nil && errors.Is(err, consensus.ErrUnknownAncestor); block, err = it.next() {
+			if err := bc.addFutureBlock(block); err != nil {
+				return nil, it.index, err
+			}
+			stats.queued++
+		}
+	}
 	stats.ignored += it.remaining()
 	return witness, it.index, err
 }
