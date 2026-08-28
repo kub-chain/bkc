@@ -17,7 +17,11 @@
 package eth
 
 import (
+	"errors"
 	"fmt"
+	"io"
+	"math/big"
+	"net"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -137,10 +141,11 @@ func MakeProtocols(backend Backend, network uint64, disc enode.Iterator) []p2p.P
 // NodeInfo represents a short summary of the `eth` sub-protocol metadata
 // known about the host peer.
 type NodeInfo struct {
-	Network uint64              `json:"network"` // Ethereum network ID (1=Mainnet, Holesky=17000)
-	Genesis common.Hash         `json:"genesis"` // SHA3 hash of the host's genesis block
-	Config  *params.ChainConfig `json:"config"`  // Chain configuration for the fork rules
-	Head    common.Hash         `json:"head"`    // Hex hash of the host's best owned block
+	Network    uint64              `json:"network"`    // Ethereum network ID (1=Mainnet, Holesky=17000)
+	Difficulty *big.Int            `json:"difficulty"` // Total difficulty of the host's blockchain
+	Genesis    common.Hash         `json:"genesis"`    // SHA3 hash of the host's genesis block
+	Config     *params.ChainConfig `json:"config"`     // Chain configuration for the fork rules
+	Head       common.Hash         `json:"head"`       // Hex hash of the host's best owned block
 }
 
 // nodeInfo retrieves some `eth` protocol metadata about the running host node.
@@ -149,10 +154,11 @@ func nodeInfo(chain *core.BlockChain, network uint64) *NodeInfo {
 	hash := head.Hash()
 
 	return &NodeInfo{
-		Network: network,
-		Genesis: chain.Genesis().Hash(),
-		Config:  chain.Config(),
-		Head:    hash,
+		Network:    network,
+		Difficulty: chain.GetTd(hash, head.Number.Uint64()),
+		Genesis:    chain.Genesis().Hash(),
+		Config:     chain.Config(),
+		Head:       hash,
 	}
 }
 
@@ -162,10 +168,40 @@ func nodeInfo(chain *core.BlockChain, network uint64) *NodeInfo {
 func Handle(backend Backend, peer *Peer) error {
 	for {
 		if err := handleMessage(backend, peer); err != nil {
-			peer.Log().Debug("Message handling failed in `eth`", "err", err)
+			// Returning here tears the connection down (see handleMessage). This
+			// used to log at debug only, which made every protocol-level peer
+			// eviction invisible at default verbosity: the peer simply vanished
+			// and reconnected, with no record of why. Diagnosing one such case
+			// cost a full day, so a rejection that costs us a peer is logged at
+			// warn, with enough context to act on.
+			//
+			// Ordinary teardown — the remote closing the socket, or our own
+			// shutdown — is expected and stays at debug to avoid drowning the
+			// signal.
+			if isRoutineDisconnect(err) {
+				peer.Log().Debug("Ethereum message handling stopped", "err", err)
+			} else {
+				peer.Log().Warn("Dropping peer, `eth` message handling failed",
+					"name", peer.Name(), "addr", peer.RemoteAddr(),
+					"version", peer.Version(), "err", err)
+			}
 			return err
 		}
 	}
+}
+
+// isRoutineDisconnect reports whether err represents an ordinary connection
+// teardown rather than a protocol-level rejection of the remote peer.
+func isRoutineDisconnect(err error) bool {
+	if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, p2p.ErrPipeClosed) || errors.Is(err, p2p.ErrShuttingDown) ||
+		errors.Is(err, errDisconnected) {
+		return true
+	}
+	// A remote that sends an explicit disconnect reason is closing the session
+	// deliberately, not misbehaving.
+	var reason p2p.DiscReason
+	return errors.As(err, &reason)
 }
 
 type msgHandler func(backend Backend, msg Decoder, peer *Peer) error

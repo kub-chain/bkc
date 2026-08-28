@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"math/rand"
 	"sort"
 	"time"
@@ -763,11 +764,30 @@ func (s *skeleton) assignTasks(success chan *headerResponse, fail chan *headerRe
 		if uint64(task*requestHeaders) >= s.scratchHead {
 			return
 		}
-		// Found a task and have peers available, assign it
-		idle := idlers.peers[0]
+		head := s.scratchHead - uint64(task*requestHeaders)
 
-		idlers.peers = idlers.peers[1:]
-		idlers.caps = idlers.caps[1:]
+		// Found a task; pick the first idle peer that can actually serve
+		// headers at this height (judged by its announced total difficulty —
+		// see peerMightServe). A peer that is still syncing itself (e.g. an
+		// empty node that static-peered to us as its only source) can only
+		// answer with an empty batch — which used to get it evicted, starving
+		// both sides forever. Skip such peers instead of asking.
+		idx := -1
+		for i, p := range idlers.peers {
+			if s.peerMightServe(p, head) {
+				idx = i
+				break
+			}
+		}
+		if idx == -1 {
+			// Nobody idle can serve this region; leave the task unassigned
+			// and look at the remaining (lower) regions.
+			continue
+		}
+		idle := idlers.peers[idx]
+
+		idlers.peers = append(idlers.peers[:idx], idlers.peers[idx+1:]...)
+		idlers.caps = append(idlers.caps[:idx], idlers.caps[idx+1:]...)
 
 		// Matched a pending task to an idle peer, allocate a unique request id
 		var reqid uint64
@@ -789,7 +809,7 @@ func (s *skeleton) assignTasks(success chan *headerResponse, fail chan *headerRe
 			revert:  fail,
 			cancel:  cancel,
 			stale:   make(chan struct{}),
-			head:    s.scratchHead - uint64(task*requestHeaders),
+			head:    head,
 		}
 		s.requests[reqid] = req
 		delete(s.idles, idle.id)
@@ -800,6 +820,33 @@ func (s *skeleton) assignTasks(success chan *headerResponse, fail chan *headerRe
 		// Inject the request into the task to block further assignments
 		s.scratchOwners[task] = idle.id
 	}
+}
+
+// peerMightServe reports whether a peer could plausibly serve headers at the
+// given height. Every protocol version in this fork carries the peer's announced
+// total difficulty (eth/66 natively in status, eth/69+ via the re-added TD field
+// in status and BlockRangeUpdate), and every block contributes at least 1
+// difficulty, so a chain whose total difficulty is td cannot contain a block at
+// height >= td. An empty node announces its genesis difficulty and is thereby
+// known-unable to answer any request near the head, while real peers have td
+// above their block number and are never wrongly excluded.
+func (s *skeleton) peerMightServe(peer *peerConnection, head uint64) bool {
+	// AnnouncedTD is deliberately used instead of Head: test peers assert that
+	// the skeleton never reads Head (it must not be used as a sync target), and
+	// this check is a capability filter, not target selection. It also reads the
+	// peer's live TD rather than BlockRange().TD, which only refreshes every 32
+	// blocks (see handler.blockRangeState.shouldSend) and is overwritten with a
+	// zeroed range by Peer.SetHead on every block announcement. Peers that do not
+	// expose it are assumed capable, preserving upstream behaviour.
+	ranger, ok := peer.peer.(interface{ AnnouncedTD() *big.Int })
+	if !ok {
+		return true
+	}
+	td := ranger.AnnouncedTD()
+	if td == nil || td.Sign() <= 0 {
+		return true // no difficulty info; assume capable
+	}
+	return td.Cmp(new(big.Int).SetUint64(head)) > 0
 }
 
 // executeTask executes a single fetch request, blocking until either a result
@@ -865,6 +912,20 @@ func (s *skeleton) executeTask(peer *peerConnection, req *headerRequest) {
 		// Cross validate the headers with the requests
 		switch {
 		case len(headers) == 0:
+			// No headers were delivered. If the peer's announced total
+			// difficulty never covered the request, that is an honest answer
+			// from a node that is still syncing itself — evicting it creates a
+			// mutual-starvation loop with an empty downstream node whose only
+			// static peer is us. Keep the session; the same check in assignTasks
+			// leaves the peer out of rotation until its chain grows. Peers that
+			// could have served the request and still sent nothing are evicted
+			// as before.
+			if !s.peerMightServe(peer, req.head) {
+				peer.log.Debug("Peer cannot serve headers yet, keeping session", "head", req.head)
+				res.Done <- nil
+				s.scheduleRevertRequest(req)
+				return
+			}
 			// No headers were delivered, reject the response and reschedule
 			peer.log.Debug("No headers delivered")
 			res.Done <- errors.New("no headers delivered")

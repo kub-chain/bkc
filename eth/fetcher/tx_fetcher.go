@@ -92,7 +92,7 @@ var errTerminated = errors.New("terminated")
 type txAnnounce struct {
 	origin string        // Identifier of the peer originating the notification
 	hashes []common.Hash // Batch of transaction hashes being announced
-	metas  []txMetadata  // Batch of metadata associated with the hashes
+	metas  []*txMetadata // Batch of metadata associated with the hashes (nil before eth/68)
 }
 
 // txMetadata provides the extra data transmitted along with the announcement
@@ -104,8 +104,12 @@ type txMetadata struct {
 
 // txMetadataWithSeq is a wrapper of transaction metadata with an extra field
 // tracking the transaction sequence number.
+//
+// The embedded metadata is a pointer and is nil for announcements that carry no
+// metadata at all, i.e. eth/66, whose NewPooledTransactionHashes message is a
+// flat hash list. Every dereference of it must therefore be nil-guarded.
 type txMetadataWithSeq struct {
-	txMetadata
+	*txMetadata
 	seq uint64
 }
 
@@ -243,14 +247,22 @@ func (f *TxFetcher) Notify(peer string, types []byte, sizes []uint32, hashes []c
 	// loop, so anything caught here is time saved internally.
 	var (
 		unknownHashes = make([]common.Hash, 0, len(hashes))
-		unknownMetas  = make([]txMetadata, 0, len(hashes))
+		unknownMetas  = make([]*txMetadata, 0, len(hashes))
 
 		duplicate   int64
 		onchain     int64
 		underpriced int64
 	)
 	for i, hash := range hashes {
-		err := f.validateMeta(hash, types[i])
+		// eth/66 announces a flat hash list, so the protocol handler passes nil
+		// types/sizes. Fall back to the legacy transaction type for the txpool
+		// filter — spelled as a literal because the core/types package is
+		// shadowed by the types parameter here.
+		kind := byte(0)
+		if types != nil {
+			kind = types[i]
+		}
+		err := f.validateMeta(hash, kind)
 		if errors.Is(err, txpool.ErrAlreadyKnown) {
 			duplicate++
 			continue
@@ -272,10 +284,18 @@ func (f *TxFetcher) Notify(peer string, types []byte, sizes []uint32, hashes []c
 
 		unknownHashes = append(unknownHashes, hash)
 
-		// Transaction metadata has been available since eth68, and all
-		// legacy eth protocols (prior to eth68) have been deprecated.
-		// Therefore, metadata is always expected in the announcement.
-		unknownMetas = append(unknownMetas, txMetadata{kind: types[i], size: sizes[i]})
+		// Transaction metadata has been available since eth68. BKC additionally
+		// speaks eth/66, which announces a flat hash list carrying no metadata,
+		// in which case the protocol handler passes nil types/sizes. Record a nil
+		// entry for those so downstream consumers can tell "peer claimed this"
+		// apart from "nothing was claimed" — fabricating a zero-valued entry
+		// would compare unequal to every real transaction and get the peer
+		// dropped on every announcement it ever makes.
+		if types == nil {
+			unknownMetas = append(unknownMetas, nil)
+		} else {
+			unknownMetas = append(unknownMetas, &txMetadata{kind: types[i], size: sizes[i]})
+		}
 	}
 	txAnnounceKnownMeter.Mark(duplicate)
 	txAnnounceUnderpricedMeter.Mark(underpriced)
@@ -560,7 +580,12 @@ func (f *TxFetcher) loop() {
 
 				// Assign the current timestamp as the wait time, but for blob transactions,
 				// skip the wait time since they are only announced.
-				if ann.metas[i].kind != types.BlobTxType {
+				//
+				// A nil meta means the announcement carried no metadata (eth/66), so
+				// the transaction type is unknown. Treat it as non-blob: eth/66 predates
+				// blob transactions, and this matches the behaviour of the zero-valued
+				// metadata that used to be fabricated for those announcements.
+				if ann.metas[i] == nil || ann.metas[i].kind != types.BlobTxType {
 					f.waittime[hash] = f.clock.Now()
 				} else {
 					hasBlob = true
@@ -680,7 +705,7 @@ func (f *TxFetcher) loop() {
 			for i, hash := range delivery.hashes {
 				if _, ok := f.waitlist[hash]; ok {
 					for peer, txset := range f.waitslots {
-						if meta := txset[hash]; meta != nil {
+						if meta := txset[hash]; meta != nil && meta.txMetadata != nil {
 							if delivery.metas[i].kind != meta.kind {
 								log.Warn("Announced transaction type mismatch", "peer", peer, "tx", hash, "type", delivery.metas[i].kind, "ann", meta.kind)
 								f.dropPeer(peer)
@@ -706,7 +731,7 @@ func (f *TxFetcher) loop() {
 					delete(f.waittime, hash)
 				} else {
 					for peer, txset := range f.announces {
-						if meta := txset[hash]; meta != nil {
+						if meta := txset[hash]; meta != nil && meta.txMetadata != nil {
 							if delivery.metas[i].kind != meta.kind {
 								log.Warn("Announced transaction type mismatch", "peer", peer, "tx", hash, "type", delivery.metas[i].kind, "ann", meta.kind)
 								f.dropPeer(peer)
@@ -995,7 +1020,7 @@ func (f *TxFetcher) scheduleFetches(timer *mclock.Timer, timeout chan struct{}, 
 			hashes = make([]common.Hash, 0, maxTxRetrievals)
 			bytes  uint64
 		)
-		f.forEachAnnounce(f.announces[peer], func(hash common.Hash, meta txMetadata) bool {
+		f.forEachAnnounce(f.announces[peer], func(hash common.Hash, meta *txMetadata) bool {
 			// If the transaction is already fetching, skip to the next one
 			if _, ok := f.fetching[hash]; ok {
 				return true
@@ -1014,7 +1039,13 @@ func (f *TxFetcher) scheduleFetches(timer *mclock.Timer, timeout chan struct{}, 
 			if len(hashes) >= maxTxRetrievals {
 				return false // break in the for-each
 			}
-			bytes += uint64(meta.size)
+			// A nil meta means the announcement carried no size (eth/66), so it
+			// contributes nothing to the byte budget and only maxTxRetrievals
+			// bounds the batch. Same as the zero-valued metadata that used to be
+			// fabricated for those announcements.
+			if meta != nil {
+				bytes += uint64(meta.size)
+			}
 			return bytes < maxTxRetrievalSize
 		})
 		// If any hashes were allocated, request them from the peer
@@ -1064,10 +1095,11 @@ func (f *TxFetcher) forEachPeer(peers map[string]struct{}, do func(peer string))
 // the do function for each until it returns false. We enforce an arrival
 // ordering to minimize the chances of transaction nonce-gaps, which result in
 // transactions being rejected by the txpool.
-func (f *TxFetcher) forEachAnnounce(announces map[common.Hash]*txMetadataWithSeq, do func(hash common.Hash, meta txMetadata) bool) {
+// The meta handed to do is nil for announcements that carried no metadata.
+func (f *TxFetcher) forEachAnnounce(announces map[common.Hash]*txMetadataWithSeq, do func(hash common.Hash, meta *txMetadata) bool) {
 	type announcement struct {
 		hash common.Hash
-		meta txMetadata
+		meta *txMetadata
 		seq  uint64
 	}
 	// Process announcements by their arrival order
