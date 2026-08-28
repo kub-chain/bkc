@@ -238,7 +238,7 @@ func (ps *peerSet) snapLen() int {
 // peerWithHighestTD retrieves the known peer with the currently highest total
 // difficulty. Ported from pre-merge go-ethereum: TD is the fork-choice authority
 // on clique/PoSA chains. Every peer advertises TD via the status / BlockRangeUpdate
-// messages, mirrored into Head() by SetHeadTD.
+// messages, mirrored into Head() by SetHead.
 func (ps *peerSet) peerWithHighestTD() *eth.Peer {
 	ps.lock.RLock()
 	defer ps.lock.RUnlock()

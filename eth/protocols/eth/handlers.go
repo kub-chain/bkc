@@ -663,7 +663,7 @@ func handleBlockRangeUpdate(backend Backend, msg Decoder, peer *Peer) error {
 	peer.lastRange.Store(&update)
 	// Keep the fork-choice fields (Head()/peerWithHighestTD) current as the
 	// peer's head advances.
-	peer.SetHeadTD(update.LatestBlockHash, update.TD)
+	peer.SetHead(update.LatestBlockHash, update.TD)
 	return nil
 }
 

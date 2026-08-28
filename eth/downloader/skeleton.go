@@ -838,6 +838,24 @@ func (s *skeleton) peerMightServe(peer *peerConnection, head uint64) bool {
 	// blocks (see handler.blockRangeState.shouldSend) and is overwritten with a
 	// zeroed range by Peer.SetHead on every block announcement. Peers that do not
 	// expose it are assumed capable, preserving upstream behaviour.
+	// Prefer the peer's announced block range: it states the head directly, so
+	// the comparison is exact. eth/69+ peers send it in status and keep it
+	// current with BlockRangeUpdate.
+	//
+	// Total difficulty is only a fallback for peers that announce no range at
+	// all (eth/66). It is a poor proxy on clique/PoSA: difficulty is 1 or 2 per
+	// block, so a peer's TD only falls below a requested height while that peer
+	// is under roughly half of it. Past that point TD says "capable" for every
+	// height and the check stops protecting anyone — which is exactly how a peer
+	// a few blocks short of the skeleton head kept being handed tip requests it
+	// could only answer empty, and got evicted for answering honestly.
+	if ranger, ok := peer.peer.(interface {
+		BlockRange() *eth.BlockRangeUpdatePacket
+	}); ok {
+		if br := ranger.BlockRange(); br != nil {
+			return br.LatestBlock >= head
+		}
+	}
 	ranger, ok := peer.peer.(interface{ AnnouncedTD() *big.Int })
 	if !ok {
 		return true
