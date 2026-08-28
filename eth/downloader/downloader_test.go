@@ -64,7 +64,7 @@ func newTesterWithNotification(t *testing.T, mode ethconfig.SyncMode, success fu
 	})
 	gspec := &core.Genesis{
 		Config:  params.TestChainConfig,
-		Alloc:   types.GenesisAlloc{testAddress: {Balance: big.NewInt(1000000000000000)}},
+		Alloc:   types.GenesisAlloc{testAddress: {Balance: big.NewInt(1e18)}}, // 1 ETH: this fork raised the base fee, so the old 1e15 covered only a single 21k tx
 		BaseFee: big.NewInt(params.InitialBaseFee),
 	}
 	chain, err := core.NewBlockChain(db, gspec, ethash.NewFaker(), nil)
