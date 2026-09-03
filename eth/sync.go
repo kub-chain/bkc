@@ -189,29 +189,9 @@ func (cs *chainSyncer) startSync() {
 		log.Debug("Chain syncer: head header fetch failed", "peer", best.ID(), "err", err)
 		return
 	}
-	// Prefer extending a live cycle over restarting one. BeaconSync forces the
-	// head in: if it does not sit directly on top of the skeleton head, the
-	// skeleton syncer tears the whole cycle down and starts over. On a CL-less
-	// chain the skeleton head only advances when a cycle runs, while the peer
-	// announces a new head every block time, so the forced path re-entered
-	// teardown on nearly every announcement - measured at ~2/min at the chain
-	// head and ~2.3/min during a fresh sync, every one of them logging
-	// "Restarting sync cycle, reason: chain gapped".
-	//
-	// BeaconExtend is the non-forcing variant: a head that cannot extend the
-	// current chain is dropped and the running cycle is left alone. It only
-	// fails outright when the syncer is idle in startup, where a forced head is
-	// the only way to begin - so that is the single case we still force.
 	log.Info("Initiating chain sync", "peer", best.ID(), "to", header.Number, "td", bestTd)
-	err = h.downloader.BeaconExtend(header)
-	if errors.Is(err, downloader.ErrSkeletonIdle) {
-		if err = h.downloader.BeaconSync(header, nil); err != nil {
-			log.Debug("Chain syncer: BeaconSync trigger failed", "err", err)
-		}
-		return
-	}
-	if err != nil {
-		log.Debug("Chain syncer: head did not extend the running cycle", "err", err)
+	if err := h.downloader.BeaconSync(header, nil); err != nil {
+		log.Debug("Chain syncer: BeaconSync trigger failed", "err", err)
 	}
 }
 

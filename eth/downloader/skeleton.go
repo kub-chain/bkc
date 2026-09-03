@@ -76,12 +76,6 @@ var errSyncTrimmed = errors.New("sync trimmed")
 // might still be propagating.
 var errTerminated = errors.New("terminated")
 
-// ErrSkeletonIdle is returned to a non-forcing head announcement (BeaconExtend)
-// when the skeleton syncer has no cycle running and is sitting in startup
-// waiting for a forced head. Callers that prefer extending a live cycle over
-// tearing it down use this to know when a forcing BeaconSync is unavoidable.
-var ErrSkeletonIdle = errors.New("skeleton idle, forced head needed for startup")
-
 // errChainReorged is an internal helper error to signal that the header chain
 // of the current sync cycle was (partially) reorged.
 var errChainReorged = errors.New("chain reorged")
@@ -286,7 +280,7 @@ func (s *skeleton) startup() {
 			// New head announced, start syncing to it, looping every time a current
 			// cycle is terminated due to a chain event (head reorg, old chain merge).
 			if !event.force {
-				event.errc <- ErrSkeletonIdle
+				event.errc <- errors.New("forced head needed for startup")
 				continue
 			}
 			event.errc <- nil // forced head accepted for startup
