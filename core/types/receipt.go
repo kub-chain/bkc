@@ -338,10 +338,28 @@ func (r *ReceiptForStorage) EncodeRLP(_w io.Writer) error {
 
 // DecodeRLP implements rlp.Decoder, and loads both consensus and implementation
 // fields of a receipt from an RLP stream.
+//
+// The canonical storage encoding is storedReceiptRLP. As a fallback, the
+// consensus (network) encoding is also accepted: a legacy list carrying the
+// Bloom, or an EIP-2718 typed envelope. Earlier builds of this fork wrote
+// receipts fetched from eth/66 peers to the database in that form verbatim
+// (see eth/protocols/eth handleReceipts66), so databases synced by them hold
+// consensus-encoded receipts for the whole downloaded range.
 func (r *ReceiptForStorage) DecodeRLP(s *rlp.Stream) error {
-	var stored storedReceiptRLP
-	if err := s.Decode(&stored); err != nil {
+	blob, err := s.Raw()
+	if err != nil {
 		return err
+	}
+	var stored storedReceiptRLP
+	if err := rlp.DecodeBytes(blob, &stored); err != nil {
+		// Not the storage encoding; try the consensus encoding before giving up.
+		// Receipt.DecodeRLP handles both the legacy list and typed envelopes and
+		// fills Status/CumulativeGasUsed/Logs (plus Bloom and Type, which the
+		// storage form omits and DeriveFields recomputes anyway).
+		if ferr := rlp.DecodeBytes(blob, (*Receipt)(r)); ferr != nil {
+			return err
+		}
+		return nil
 	}
 	if err := (*Receipt)(r).setStatus(stored.PostStateOrStatus); err != nil {
 		return err
