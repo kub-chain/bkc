@@ -588,3 +588,73 @@ func clearComputedFieldsOnLogs(logs []*Log) []*Log {
 	}
 	return l
 }
+
+// TestReceiptForStorageDecodeConsensusEncoding checks that stored receipts are
+// readable both in the canonical storage encoding and in the consensus
+// (network) encoding, which earlier builds wrote to the database verbatim when
+// syncing receipts from eth/66 peers.
+func TestReceiptForStorageDecodeConsensusEncoding(t *testing.T) {
+	receipts := Receipts{
+		&Receipt{
+			Type:              LegacyTxType,
+			Status:            ReceiptStatusSuccessful,
+			CumulativeGasUsed: 21000,
+			Logs:              []*Log{},
+		},
+		&Receipt{
+			Type:              DynamicFeeTxType,
+			Status:            ReceiptStatusFailed,
+			CumulativeGasUsed: 121000,
+			Logs: []*Log{
+				{Address: common.HexToAddress("0x11"), Topics: []common.Hash{common.HexToHash("0xaa")}, Data: []byte{1, 2, 3}},
+				{Address: common.HexToAddress("0x22"), Topics: []common.Hash{common.HexToHash("0xbb"), common.HexToHash("0xcc")}, Data: nil},
+			},
+		},
+	}
+	for _, r := range receipts {
+		r.Bloom = CreateBloom(r)
+	}
+	storage := make([]*ReceiptForStorage, len(receipts))
+	for i, r := range receipts {
+		storage[i] = (*ReceiptForStorage)(r)
+	}
+	storageEnc, err := rlp.EncodeToBytes(storage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	consensusEnc, err := rlp.EncodeToBytes(receipts) // legacy list + typed envelope, Bloom included
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(storageEnc, consensusEnc) {
+		t.Fatal("test setup: encodings should differ")
+	}
+	for name, enc := range map[string][]byte{"storage": storageEnc, "consensus": consensusEnc} {
+		var got []*ReceiptForStorage
+		if err := rlp.DecodeBytes(enc, &got); err != nil {
+			t.Fatalf("%s: decode failed: %v", name, err)
+		}
+		if len(got) != len(receipts) {
+			t.Fatalf("%s: got %d receipts, want %d", name, len(got), len(receipts))
+		}
+		for i, want := range receipts {
+			have := (*Receipt)(got[i])
+			if have.Status != want.Status || have.CumulativeGasUsed != want.CumulativeGasUsed {
+				t.Fatalf("%s: receipt %d status/gas mismatch: have %d/%d want %d/%d", name, i, have.Status, have.CumulativeGasUsed, want.Status, want.CumulativeGasUsed)
+			}
+			if len(have.Logs) != len(want.Logs) {
+				t.Fatalf("%s: receipt %d has %d logs, want %d", name, i, len(have.Logs), len(want.Logs))
+			}
+			for j := range want.Logs {
+				if have.Logs[j].Address != want.Logs[j].Address || !reflect.DeepEqual(have.Logs[j].Topics, want.Logs[j].Topics) || !bytes.Equal(have.Logs[j].Data, want.Logs[j].Data) {
+					t.Fatalf("%s: receipt %d log %d mismatch", name, i, j)
+				}
+			}
+		}
+	}
+	// Garbage must still be rejected.
+	var bad []*ReceiptForStorage
+	if err := rlp.DecodeBytes(common.FromHex("0xc3c20102"), &bad); err == nil {
+		t.Fatal("expected decode error for malformed receipt")
+	}
+}
