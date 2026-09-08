@@ -23,6 +23,7 @@ import (
 	"iter"
 	"math/big"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/rlp"
 )
@@ -189,6 +190,27 @@ func (rl *ReceiptList) EncodeForStorage() (rlp.RawValue, error) {
 	w.ListEnd(outer)
 	w.Flush()
 	return out.Bytes(), nil
+}
+
+// receiptsWireToStorage converts one block's eth/66 receipt list from the
+// consensus (network) encoding — Bloom included, EIP-2718 typed envelopes —
+// into the database storage encoding written by rawdb.WriteReceipts. It also
+// returns the receipts root derived from the decoded list, for validation
+// against the block header.
+func receiptsWireToStorage(raw rlp.RawValue, hasher types.ListHasher) (rlp.RawValue, common.Hash, error) {
+	var receipts types.Receipts
+	if err := rlp.DecodeBytes(raw, &receipts); err != nil {
+		return nil, common.Hash{}, err
+	}
+	storage := make([]*types.ReceiptForStorage, len(receipts))
+	for i, r := range receipts {
+		storage[i] = (*types.ReceiptForStorage)(r)
+	}
+	enc, err := rlp.EncodeToBytes(storage)
+	if err != nil {
+		return nil, common.Hash{}, err
+	}
+	return enc, types.DeriveSha(receipts, hasher), nil
 }
 
 // Derivable returns a DerivableList, which can be used to decode

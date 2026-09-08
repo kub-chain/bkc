@@ -2060,8 +2060,10 @@ func testInsertKnownChainData(t *testing.T, typ string, scheme string) {
 	if err := inserter(append(blocks, blocks2...), append(receipts, receipts2...)); err != nil {
 		t.Fatalf("failed to insert chain data: %v", err)
 	}
-	// Post-merge the chain should change even if td is lower.
-	asserter(t, blocks2[len(blocks2)-1])
+	// The head shouldn't change: fork choice is TD-based on this chain (see
+	// core.ForkChoice), so a longer but lighter chain does not win. The
+	// *WithMerging variants below keep the post-merge "last one wins" behaviour.
+	asserter(t, blocks3[len(blocks3)-1])
 
 	// Rollback the heavier chain and re-insert the longer chain again.
 	chain.SetHead(rollback - 1)

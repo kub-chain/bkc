@@ -17,6 +17,7 @@
 package downloader
 
 import (
+	"errors"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -94,19 +95,20 @@ func (q *receiptQueue) request(peer *peerConnection, req *fetchRequest, resCh ch
 // deliver is responsible for taking a generic response packet from the concurrent
 // fetcher, unpacking the receipt data and delivering it to the downloader's queue.
 func (q *receiptQueue) deliver(peer *peerConnection, packet *eth.Response) (int, error) {
-	// packet.Res carries the receipts payload, but its concrete type depends on
-	// the negotiated eth protocol version (BKC peers can be on eth/66):
-	//   - eth/69, eth/70 → *eth.ReceiptsRLPResponse
-	//   - eth/66         → *eth.ReceiptsRLPPacket
-	// Both are []rlp.RawValue with identical contents, so the eth/66 form is just
-	// converted to the canonical Response type. A blind type assertion would panic
-	// when syncing from an eth/66 peer, which is why this switch exists.
+	// packet.Res carries one storage-encoded receipt list per block. Whatever is
+	// delivered here is written to the database verbatim by InsertReceiptChain,
+	// so it MUST be in the storage encoding: the eth/69+ handler converts via
+	// ReceiptList.EncodeForStorage and the eth/66 handler (BKC peers on old geth)
+	// via receiptsWireToStorage. *eth.ReceiptsRLPPacket is the raw eth/66 wire
+	// form (consensus encoding, Bloom included) and is no longer delivered; it is
+	// kept here only so a stray delivery is dropped instead of panicking.
 	var receipts eth.ReceiptsRLPResponse
 	switch v := packet.Res.(type) {
-	case *eth.ReceiptsRLPResponse: // eth/69, eth/70
+	case *eth.ReceiptsRLPResponse: // eth/66 (converted), eth/69, eth/70
 		receipts = *v
-	case *eth.ReceiptsRLPPacket: // eth/66
-		receipts = eth.ReceiptsRLPResponse(*v)
+	case *eth.ReceiptsRLPPacket:
+		peer.log.Warn("Dropping raw eth/66 receipts delivery (not storage-encoded)", "count", len(*v))
+		return 0, errors.New("raw eth/66 receipts delivery")
 	}
 	hashes := packet.Meta.([]common.Hash) // {receipt hashes}
 	accepted, err := q.queue.DeliverReceipts(peer.id, receipts, hashes)

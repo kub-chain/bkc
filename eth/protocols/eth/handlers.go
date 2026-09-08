@@ -663,7 +663,7 @@ func handleBlockRangeUpdate(backend Backend, msg Decoder, peer *Peer) error {
 	peer.lastRange.Store(&update)
 	// Keep the fork-choice fields (Head()/peerWithHighestTD) current as the
 	// peer's head advances.
-	peer.SetHeadTD(update.LatestBlockHash, update.TD)
+	peer.SetHead(update.LatestBlockHash, update.TD)
 	return nil
 }
 
@@ -859,27 +859,37 @@ func ServiceGetReceiptsQuery(chain *core.BlockChain, query GetReceiptsRequest) [
 }
 
 // handleReceipts66 dispatches an inbound eth/66 receipt delivery to its
-// pending request. The eth/66 wire format embeds the legacy bloom field, so
-// we deliver the raw per-block RLP slices and let the caller decode if needed.
+// pending request.
+//
+// The eth/66 wire format is the consensus encoding (Bloom included, EIP-2718
+// typed envelopes), whereas the downloader hands whatever we deliver straight
+// to InsertReceiptChain and from there into the freezer. So, exactly like
+// dispatchReceipts does for eth/69+, convert every block's list to the storage
+// encoding here and derive the receipt roots from the decoded receipts. An
+// undecodable list is delivered as an empty list with a zero root, which the
+// downloader rejects on root mismatch.
 func handleReceipts66(backend Backend, msg Decoder, peer *Peer) error {
 	res := new(ReceiptsRLPPacket66)
 	if err := msg.Decode(res); err != nil {
 		return fmt.Errorf("Receipts: %w", err)
 	}
-	metadata := func() interface{} {
-		hasher := trie.NewStackTrie(nil)
-		hashes := make([]common.Hash, len(res.ReceiptsRLPPacket))
-		for i, rawEnc := range res.ReceiptsRLPPacket {
-			var receipts types.Receipts
-			if err := rlp.DecodeBytes(rawEnc, &receipts); err == nil {
-				hashes[i] = types.DeriveSha(receipts, hasher)
-			}
+	var (
+		hasher = trie.NewStackTrie(nil)
+		hashes = make([]common.Hash, len(res.ReceiptsRLPPacket))
+		enc    = make(ReceiptsRLPResponse, len(res.ReceiptsRLPPacket))
+	)
+	for i, rawEnc := range res.ReceiptsRLPPacket {
+		storage, root, err := receiptsWireToStorage(rawEnc, hasher)
+		if err != nil {
+			log.Debug("Undecodable eth/66 receipts", "peer", peer.id, "index", i, "err", err)
+			enc[i] = rlp.EmptyList
+			continue
 		}
-		return hashes
+		enc[i], hashes[i] = storage, root
 	}
 	return peer.dispatchResponse(&Response{
 		id:   res.RequestId,
 		code: ReceiptsMsg,
-		Res:  &res.ReceiptsRLPPacket,
-	}, metadata)
+		Res:  &enc,
+	}, func() interface{} { return hashes })
 }

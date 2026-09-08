@@ -72,6 +72,14 @@ type chainSyncer struct {
 	handler      *handler
 	startTrigger chan struct{} // peer connect -> maybe start a sync
 	feedTrigger  chan struct{} // block broadcast -> feed skeleton head / maybe start
+
+	// skeletonStarted flips true after the first successful BeaconSync of this
+	// session. The skeleton loop never exits once started (errSyncLinked just
+	// re-parks it waiting for head events), so a sticky bool is accurate. Only
+	// read/written from loop()'s goroutine. Note SkeletonHead() alone is not a
+	// liveness signal: it reads persisted progress and can return a stale head
+	// from a previous run.
+	skeletonStarted bool
 }
 
 // newChainSyncer creates a chainSyncer.
@@ -182,6 +190,17 @@ func (cs *chainSyncer) startSync() {
 		return
 	}
 
+	// If the skeleton is already running, prefer extending it contiguously over
+	// a forced retarget: a forced head that gaps the current skeleton head tears
+	// the whole sync cycle down (errChainGapped -> "Restarting sync cycle"),
+	// cancelling every in-flight header request. A +1 extension is always
+	// accepted, and pulling headers by number is gap-tolerant. Only when the
+	// immediate child of the skeleton head is rejected (the remote chain forked
+	// away from the skeleton) do we fall through to a forced retarget.
+	if cs.skeletonStarted && cs.extendSkeleton(best) {
+		return
+	}
+
 	// Peer is on a heavier chain. Fetch its head header (the BeaconSync target,
 	// and the only way to learn an eth/66 peer's head number).
 	header, err := fetchHeadHeader(best, bestHash)
@@ -192,7 +211,9 @@ func (cs *chainSyncer) startSync() {
 	log.Info("Initiating chain sync", "peer", best.ID(), "to", header.Number, "td", bestTd)
 	if err := h.downloader.BeaconSync(header, nil); err != nil {
 		log.Debug("Chain syncer: BeaconSync trigger failed", "err", err)
+		return
 	}
+	cs.skeletonStarted = true
 }
 
 // feedSkeletonHead keeps the beacon skeleton head tracking the network tip
@@ -219,27 +240,40 @@ func (cs *chainSyncer) feedSkeletonHead() {
 	if best == nil {
 		return
 	}
+	cs.extendSkeleton(best)
+}
+
+// extendSkeleton advances the beacon skeleton head by pulling the headers
+// immediately above it from the peer (by number, ascending) and feeding them
+// one at a time via BeaconExtend. Pulling by number makes it gap-tolerant: a
+// dropped gossip message cannot permanently freeze the head, the next wakeup
+// simply fetches whatever is still missing. downloader.MaxHeaderFetch is the
+// most a single request can return, so a backlog is closed in as few wakeups
+// as possible; steady state pulls only the ~1 block produced per tick.
+//
+// It reports whether the skeleton remains a valid extension target. false
+// means the immediate child of the skeleton head was rejected — the remote
+// chain has forked/reorged away from the skeleton — and the caller should
+// force a BeaconSync retarget. A rejection after at least one successful
+// extension is just a benign stop (e.g. duplicate announce) and reports true.
+func (cs *chainSyncer) extendSkeleton(best *eth.Peer) bool {
+	d := cs.handler.downloader
 	head := d.SkeletonHead()
 	if head == nil {
-		return
+		return false
 	}
-	// downloader.MaxHeaderFetch is the most a single header request can return,
-	// so a backlog is closed in as few wakeups as possible. Steady state pulls
-	// only the ~1 block produced per tick; this ceiling only matters while
-	// catching up.
 	headers, err := fetchHeaderRange(best, head.Number.Uint64()+1, downloader.MaxHeaderFetch)
 	if err != nil {
-		log.Debug("Skeleton head feed: header fetch failed", "peer", best.ID(), "err", err)
-		return
+		log.Debug("Skeleton extend: header fetch failed", "peer", best.ID(), "err", err)
+		return true // network hiccup; retry on the next wakeup, don't retarget
 	}
-	for _, header := range headers {
+	for i, header := range headers {
 		if err := d.BeaconExtend(header); err != nil {
-			// A gap or fork stops the contiguous extend; the next wakeup retries
-			// from the (possibly advanced) skeleton head.
-			log.Debug("Skeleton head feed: extend stopped", "number", header.Number, "err", err)
-			return
+			log.Debug("Skeleton extend stopped", "number", header.Number, "err", err)
+			return i > 0
 		}
 	}
+	return true
 }
 
 // fetchHeadHeader pulls a single header from the peer by hash, used to

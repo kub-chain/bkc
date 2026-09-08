@@ -1009,6 +1009,17 @@ func (d *Downloader) processSnapSyncContent() error {
 				oldTail = afterP
 				continue
 			}
+		} else {
+			// The pivot moved beyond every result held, the accumulated backlog
+			// included, so the split degenerated to pre-pivot data only, which was
+			// just flushed above. Drop the accumulators, otherwise the next
+			// iteration prepends the already-committed backlog in front of a fresh
+			// batch that starts where the queue left off, splicing a gap into the
+			// chain that ValidateHeaderChain rejects as a non-contiguous insert.
+			//
+			// Releasing the locked pivot also hands the pivot move back to the
+			// branch above, which retargets state sync at the new pivot root.
+			oldPivot, oldTail = nil, nil
 		}
 		// Fast sync done, pivot commit done, full import
 		if err := d.importBlockResults(afterP); err != nil {

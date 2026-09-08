@@ -134,6 +134,11 @@ func (it *insertIterator) next() (*types.Block, error) {
 	return it.chain[it.index], it.validator.ValidateBody(it.chain[it.index])
 }
 
+// first returns the first block in the iterator's chain.
+func (it *insertIterator) first() *types.Block {
+	return it.chain[0]
+}
+
 // previous returns the previous header that was being processed, or nil.
 func (it *insertIterator) previous() *types.Header {
 	if it.index < 1 {
@@ -148,11 +153,6 @@ func (it *insertIterator) current() *types.Header {
 		return nil
 	}
 	return it.chain[it.index].Header()
-}
-
-// first returns the first block in the it.
-func (it *insertIterator) first() *types.Block {
-	return it.chain[0]
 }
 
 // remaining returns the number of remaining blocks.
