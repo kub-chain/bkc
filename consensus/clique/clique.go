@@ -1448,7 +1448,16 @@ func (c *Clique) Seal(chain consensus.ChainHeaderReader, block *types.Block, res
 	delay := time.Until(time.Unix(int64(header.Time), 0))
 	slashed := false
 	if chain.Config().IsChaophraya(header.Number) {
-		if isNoturnDifficulty(header.Difficulty) {
+		// The jitter exists so that two backups do not release at the same
+		// instant, the loser seeing the winner's block and standing down. From
+		// Zurich there is never more than one: Basel moved the official-node slot
+		// to the super-node, so parseSpanExtra zeroes OfficialNode on every span
+		// boundary, and the out-of-turn check further down lets nobody but
+		// OfficialNode/SuperNode publish. With a single producer the jitter has
+		// nothing to separate - it is 0-500ms spent on every backup block, half a
+		// slot at a 1s period - and dropping it makes the release deterministic,
+		// which is what the out-of-turn wait window below has to be tuned against.
+		if isNoturnDifficulty(header.Difficulty) && !chain.Config().IsZurich(header.Number) {
 			delay += time.Duration(rand.Int63n(int64(wiggleTime)))
 		}
 		sctx := context.Background()
