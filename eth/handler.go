@@ -483,33 +483,37 @@ func (h *handler) Start(maxPeers int) {
 	go h.protoTracker()
 }
 
-// isDirectPeer reports whether a peer was explicitly wired up by the operator,
-// either as a trusted peer or as a static dial target.
-func isDirectPeer(p *ethPeer) bool {
-	return p.Trusted() || p.StaticDialed()
+// isTrustedPeer reports whether the operator marked this peer as trusted, via
+// P2P.TrustedNodes in config.toml or admin_addTrustedPeer at runtime.
+//
+// Only trust counts here, not StaticDialed(): a static dial target is static
+// only on the side that dialled out, so keying off it gives one-way treatment
+// on a link that is static at one end and inbound at the other. Trust is
+// recorded per node id and applies whichever way the connection was opened.
+func isTrustedPeer(p *ethPeer) bool {
+	return p.Trusted()
 }
 
 // selectBroadcastPeers picks the peers that receive a full block propagation.
 //
 // The stock rule sends the full block to a random sqrt(len(peers)) subset and
 // leaves everyone else to the announce/fetch path, which costs two extra round
-// trips. Validators and the nodes they are explicitly wired to
-// (static-nodes.json / admin_addPeer, and trusted peers) cannot afford that at
-// a 1s period, so they always receive the full block and the sqrt subset is
-// drawn from the remaining peers on top of that.
-func selectBroadcastPeers(peers []*ethPeer, isDirect func(*ethPeer) bool) []*ethPeer {
+// trips. Validators and the nodes wired to them cannot afford that at a 1s
+// period, so every trusted peer always receives the full block and the sqrt
+// subset is drawn from the remaining peers on top of that.
+func selectBroadcastPeers(peers []*ethPeer, isTrusted func(*ethPeer) bool) []*ethPeer {
 	var (
-		direct = make([]*ethPeer, 0, len(peers))
-		rest   = make([]*ethPeer, 0, len(peers))
+		trusted = make([]*ethPeer, 0, len(peers))
+		rest    = make([]*ethPeer, 0, len(peers))
 	)
 	for _, peer := range peers {
-		if isDirect(peer) {
-			direct = append(direct, peer)
+		if isTrusted(peer) {
+			trusted = append(trusted, peer)
 		} else {
 			rest = append(rest, peer)
 		}
 	}
-	return append(direct, rest[:int(math.Sqrt(float64(len(rest))))]...)
+	return append(trusted, rest[:int(math.Sqrt(float64(len(rest))))]...)
 }
 
 // BroadcastBlock either propagates a full block to a subset of peers or
@@ -529,7 +533,7 @@ func (h *handler) BroadcastBlock(block *types.Block, propagate bool) {
 		}
 		td := new(big.Int).Add(parentTD, block.Difficulty())
 
-		transfer := selectBroadcastPeers(peers, isDirectPeer)
+		transfer := selectBroadcastPeers(peers, isTrustedPeer)
 		for _, peer := range transfer {
 			peer.AsyncSendNewBlock(block, td)
 		}
