@@ -483,6 +483,35 @@ func (h *handler) Start(maxPeers int) {
 	go h.protoTracker()
 }
 
+// isDirectPeer reports whether a peer was explicitly wired up by the operator,
+// either as a trusted peer or as a static dial target.
+func isDirectPeer(p *ethPeer) bool {
+	return p.Trusted() || p.StaticDialed()
+}
+
+// selectBroadcastPeers picks the peers that receive a full block propagation.
+//
+// The stock rule sends the full block to a random sqrt(len(peers)) subset and
+// leaves everyone else to the announce/fetch path, which costs two extra round
+// trips. Validators and the nodes they are explicitly wired to
+// (static-nodes.json / admin_addPeer, and trusted peers) cannot afford that at
+// a 1s period, so they always receive the full block and the sqrt subset is
+// drawn from the remaining peers on top of that.
+func selectBroadcastPeers(peers []*ethPeer, isDirect func(*ethPeer) bool) []*ethPeer {
+	var (
+		direct = make([]*ethPeer, 0, len(peers))
+		rest   = make([]*ethPeer, 0, len(peers))
+	)
+	for _, peer := range peers {
+		if isDirect(peer) {
+			direct = append(direct, peer)
+		} else {
+			rest = append(rest, peer)
+		}
+	}
+	return append(direct, rest[:int(math.Sqrt(float64(len(rest))))]...)
+}
+
 // BroadcastBlock either propagates a full block to a subset of peers or
 // announces its availability via NewBlockHashes, depending on `propagate`.
 func (h *handler) BroadcastBlock(block *types.Block, propagate bool) {
@@ -500,7 +529,7 @@ func (h *handler) BroadcastBlock(block *types.Block, propagate bool) {
 		}
 		td := new(big.Int).Add(parentTD, block.Difficulty())
 
-		transfer := peers[:int(math.Sqrt(float64(len(peers))))]
+		transfer := selectBroadcastPeers(peers, isDirectPeer)
 		for _, peer := range transfer {
 			peer.AsyncSendNewBlock(block, td)
 		}
