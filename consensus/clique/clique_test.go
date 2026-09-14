@@ -17,10 +17,13 @@
 package clique
 
 import (
+	"errors"
 	"math/big"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/consensus/clique/mock"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/rawdb"
@@ -272,5 +275,58 @@ func TestSealHashDeterministicAtEachFork(t *testing.T) {
 				t.Errorf("%s: SealHash not deterministic for equivalent inputs", c.name)
 			}
 		})
+	}
+}
+
+// stubChain is the smallest ChainHeaderReader carrying a chain config, enough to
+// walk verifyHeader past its future-timestamp check.
+type stubChain struct {
+	config *params.ChainConfig
+}
+
+func (s *stubChain) Config() *params.ChainConfig                 { return s.config }
+func (s *stubChain) CurrentHeader() *types.Header                { return nil }
+func (s *stubChain) GetHeader(common.Hash, uint64) *types.Header { return nil }
+func (s *stubChain) GetHeaderByNumber(uint64) *types.Header      { return nil }
+func (s *stubChain) GetHeaderByHash(common.Hash) *types.Header   { return nil }
+func (s *stubChain) GetTd(common.Hash, uint64) *big.Int          { return nil }
+
+// zurichConfig returns a Clique config whose Zurich fork installs period at forkBlock.
+func zurichConfig(period uint64, forkBlock int64) *params.ChainConfig {
+	return &params.ChainConfig{
+		ChainID:     big.NewInt(25925),
+		Clique:      &params.CliqueConfig{Period: 3, Epoch: 200, Span: 200},
+		ZurichBlock: &params.ZurichConfig{Block: big.NewInt(forkBlock), Period: period},
+	}
+}
+
+// TestVerifyHeaderFutureDrift pins the tolerated clock drift: a header up to a
+// second ahead of the local clock gets past the future check, two seconds ahead
+// is still rejected.
+func TestVerifyHeaderFutureDrift(t *testing.T) {
+	config := zurichConfig(1, 0)
+	engine := New(config, rawdb.NewMemoryDatabase(), nil, nil)
+	chain := &stubChain{config: config}
+
+	for _, tt := range []struct {
+		offset int64
+		want   bool // whether ErrFutureBlock is expected
+	}{
+		{offset: -1, want: false},
+		{offset: 0, want: false},
+		{offset: 1, want: false},
+		{offset: 2, want: true},
+		{offset: 3600, want: true},
+	} {
+		header := &types.Header{
+			Number:     big.NewInt(10),
+			Difficulty: new(big.Int),
+			Extra:      make([]byte, extraVanity+extraSeal),
+			Time:       uint64(time.Now().Unix() + tt.offset),
+		}
+		err := engine.verifyHeader(chain, header, nil)
+		if have := errors.Is(err, consensus.ErrFutureBlock); have != tt.want {
+			t.Errorf("drift %+ds: future block %v, want %v (err %v)", tt.offset, have, tt.want, err)
+		}
 	}
 }

@@ -63,6 +63,7 @@ const (
 	inmemorySnapshots  = 128                    // Number of recent vote snapshots to keep in memory
 	inmemorySignatures = 4096                   // Number of recent block signatures to keep in memory
 	wiggleTime         = 500 * time.Millisecond // Random delay for out-of-turn signers
+	allowedFutureDrift = 1 * time.Second        // Clock drift tolerated when verifying header timestamps
 
 	validatorBytesLength = 40 // Validator has 20 bytes for an address and 20 for a power
 	contractBytesLength  = 60 // Bytes length of 3 PoSA contracts (20 each)
@@ -345,8 +346,10 @@ func (c *Clique) verifyHeader(chain consensus.ChainHeaderReader, header *types.H
 	}
 	number := header.Number.Uint64()
 
-	// Don't waste time checking blocks from the future
-	if header.Time > uint64(time.Now().Unix()) {
+	// Don't waste time checking blocks from the future, bar the tolerated drift
+	// that keeps a receiver with a lagging clock from rejecting every block.
+	// The hard ceiling stays with core.maxTimeFutureBlocks.
+	if header.Time > uint64(time.Now().Add(allowedFutureDrift).Unix()) {
 		return consensus.ErrFutureBlock
 	}
 	// Checkpoint blocks need to enforce zero beneficiary.
