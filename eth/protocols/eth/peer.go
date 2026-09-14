@@ -53,11 +53,17 @@ const (
 
 	// maxQueuedBlocks is the maximum number of block propagations to queue up
 	// before dropping broadcasts. Stale blocks are not worth queueing.
-	maxQueuedBlocks = 4
+	//
+	// Raised from 4 to 16: at a 1s period a peer whose writer
+	// is momentarily blocked (slow link, TLS backpressure) overflows a 4-slot
+	// queue within four seconds and the propagation is dropped outright,
+	// leaving that peer to rediscover the head through the much slower
+	// announce/fetch path.
+	maxQueuedBlocks = 16
 
 	// maxQueuedBlockAnns is the maximum number of block announcements to queue
 	// up before dropping broadcasts. Same rationale as maxQueuedBlocks.
-	maxQueuedBlockAnns = 4
+	maxQueuedBlockAnns = 16
 )
 
 // receiptRequest tracks the state of an in-flight receipt retrieval operation.
