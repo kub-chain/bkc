@@ -784,6 +784,7 @@ func (c *Clique) verifySealPoS(snap *Snapshot, header *types.Header, parents []*
 	}
 	return nil
 }
+
 // Prepare implements consensus.Engine, preparing all the consensus fields of the
 // header for running the transactions on top.
 func (c *Clique) Prepare(chain consensus.ChainHeaderReader, header *types.Header) error {
@@ -912,10 +913,19 @@ func (c *Clique) Prepare(chain consensus.ChainHeaderReader, header *types.Header
 		header.MixDigest = common.Hash{}
 	}
 
-	header.Time = parent.Time + c.config.GetBlockPeriod(header.Number)
+	period := c.config.GetBlockPeriod(header.Number)
+	header.Time = parent.Time + period
 
 	if wasSlashed, err := c.isPreviousBlockSlashed(chain, snap, parent, header); err == nil && wasSlashed {
-		header.Time += 2
+		// Pre-Zurich the penalty is an absolute 2s, deliberately kept because the
+		// blocks on the live chain carry it. From Zurich it is one block period, so
+		// the chain idles exactly one slot at any period: the absolute 2s would
+		// leave two whole slots idle at a 1s period.
+		if c.config.IsZurich(header.Number) {
+			header.Time += period
+		} else {
+			header.Time += 2
+		}
 	}
 
 	if header.Time < uint64(time.Now().Unix()) {
