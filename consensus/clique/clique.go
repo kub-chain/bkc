@@ -1502,7 +1502,16 @@ func (c *Clique) Seal(chain consensus.ChainHeaderReader, block *types.Block, res
 		// Post-Chaophraya: out-of-turn or slashed-inturn sealing waits an extra window,
 		// after which only OfficialNode/SuperNode are permitted to publish the block.
 		if chain.Config().IsChaophraya(header.Number) && (!isInturnDifficulty(header.Difficulty) || slashed) {
+			// The window has to outlast the slot the in-turn signer still owns, so
+			// from Zurich it is one block period rather than an absolute 2s: at a 1s
+			// period the constant idles two whole slots on every block the in-turn
+			// signer misses. A slashed in-turn signer never publishes at all - the
+			// check below blocks it on its own node - so nothing can arrive late and
+			// the window stays zero.
 			waitTime := 2 * time.Second
+			if chain.Config().IsZurich(header.Number) {
+				waitTime = time.Duration(chain.Config().GetBlockPeriod(header.Number)) * time.Second
+			}
 			if slashed {
 				waitTime = 0
 			}
