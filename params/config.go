@@ -208,6 +208,7 @@ var (
 		ChaophrayaBangkokBlock: nil, // not applicable on mainnet
 		LausanneBlock:          nil,
 		BaselBlock:             nil,
+		ZurichBlock:            nil,
 		MuirGlacierBlock:       nil,
 		BerlinBlock:            nil,
 		LondonBlock:            nil,
@@ -245,6 +246,7 @@ var (
 		ChaophrayaBangkokBlock: nil, // PoSA activation on testnet
 		LausanneBlock:          nil,
 		BaselBlock:             nil,
+		ZurichBlock:            nil,
 		MuirGlacierBlock:       nil,
 		BerlinBlock:            nil,
 		LondonBlock:            nil,
@@ -515,6 +517,13 @@ type BaselConfig struct {
 	SuperNodeOwner common.Address `json:"superNodeOwner,omitempty"` // SuperNode owner address
 }
 
+// ZurichConfig represents the configuration for the Zurich BKC hardfork.
+// Basel carries the period in force before Zurich, so Zurich needs its own.
+type ZurichConfig struct {
+	Block  *big.Int `json:"block,omitempty"`  // Block number where the fork activates
+	Period uint64   `json:"period,omitempty"` // New block period after the fork
+}
+
 // CheckpointOracleConfig represents a set of checkpoint contract(which acts as an oracle)
 // config which used for light client checkpoint syncing.
 type CheckpointOracleConfig struct {
@@ -547,11 +556,12 @@ type ChainConfig struct {
 	IstanbulBlock       *big.Int `json:"istanbulBlock,omitempty"`       // Istanbul switch block (nil = no fork, 0 = already on istanbul)
 
 	// BKC-specific hardforks (block-based)
-	ErawanBlock            *big.Int     `json:"erawanBlock,omitempty"`            // Erawan switch block — BKC EIP-1559 equivalent (nil = no fork, 0 = already on Erawan)
-	ChaophrayaBlock        *big.Int     `json:"chaophrayaBlock,omitempty"`        // Chaophraya switch block — PoSA activation on mainnet (nil = no fork)
-	ChaophrayaBangkokBlock *big.Int     `json:"chaophrayaBangkokBlock,omitempty"` // ChaophrayaBangkok switch block — PoSA activation on testnet (nil = no fork)
-	LausanneBlock          *big.Int     `json:"lausanneBlock,omitempty"`          // Lausanne switch block — BKC hardfork (nil = no fork)
-	BaselBlock             *BaselConfig `json:"baselBlock,omitempty"`             // Basel config — changes block period (nil = no fork)
+	ErawanBlock            *big.Int      `json:"erawanBlock,omitempty"`            // Erawan switch block — BKC EIP-1559 equivalent (nil = no fork, 0 = already on Erawan)
+	ChaophrayaBlock        *big.Int      `json:"chaophrayaBlock,omitempty"`        // Chaophraya switch block — PoSA activation on mainnet (nil = no fork)
+	ChaophrayaBangkokBlock *big.Int      `json:"chaophrayaBangkokBlock,omitempty"` // ChaophrayaBangkok switch block — PoSA activation on testnet (nil = no fork)
+	LausanneBlock          *big.Int      `json:"lausanneBlock,omitempty"`          // Lausanne switch block — BKC hardfork (nil = no fork)
+	BaselBlock             *BaselConfig  `json:"baselBlock,omitempty"`             // Basel config — changes block period (nil = no fork)
+	ZurichBlock            *ZurichConfig `json:"zurichBlock,omitempty"`            // Zurich config — lowers the block period to 1 s (nil = no fork)
 
 	MuirGlacierBlock   *big.Int `json:"muirGlacierBlock,omitempty"`   // Eip-2384 (bomb delay) switch block (nil = no fork, 0 = already activated)
 	BerlinBlock        *big.Int `json:"berlinBlock,omitempty"`        // Berlin switch block (nil = no fork, 0 = already on berlin)
@@ -906,10 +916,23 @@ func (c *ChainConfig) IsBasel(num *big.Int) bool {
 	return false
 }
 
+// IsZurich returns whether num is either equal to or greater than the Zurich fork block.
+func (c *ChainConfig) IsZurich(num *big.Int) bool {
+	if c.ZurichBlock != nil && c.ZurichBlock.Block != nil {
+		return isBlockForked(c.ZurichBlock.Block, num)
+	}
+	return false
+}
+
 // GetBlockPeriod returns the block period to use at the given block number.
-// After Basel activates with a non-zero Period, that period is returned; otherwise
-// the Clique period is used.
+// The newest activated fork with a non-zero Period wins, Zurich before Basel;
+// otherwise the Clique period is used.
 func (c *ChainConfig) GetBlockPeriod(num *big.Int) uint64 {
+	if c.Clique != nil && c.IsZurich(num) {
+		if c.ZurichBlock != nil && c.ZurichBlock.Period > 0 {
+			return c.ZurichBlock.Period
+		}
+	}
 	if c.Clique != nil && c.IsBasel(num) {
 		if c.BaselBlock != nil && c.BaselBlock.Period > 0 {
 			return c.BaselBlock.Period
@@ -1106,6 +1129,12 @@ func (c *ChainConfig) CheckConfigForkOrder() error {
 			}
 			return nil
 		}(), optional: true},
+		{name: "zurichBlock", block: func() *big.Int {
+			if c.ZurichBlock != nil {
+				return c.ZurichBlock.Block
+			}
+			return nil
+		}(), optional: true},
 		{name: "muirGlacierBlock", block: c.MuirGlacierBlock, optional: true},
 		{name: "berlinBlock", block: c.BerlinBlock},
 		{name: "londonBlock", block: c.LondonBlock},
@@ -1266,6 +1295,16 @@ func (c *ChainConfig) checkCompatible(newcfg *ChainConfig, headNumber *big.Int, 
 	}
 	if isForkBlockIncompatible(baselBlock, newBaselBlock, headNumber) {
 		return newBlockCompatError("Basel fork block", baselBlock, newBaselBlock)
+	}
+	var zurichBlock, newZurichBlock *big.Int
+	if c.ZurichBlock != nil {
+		zurichBlock = c.ZurichBlock.Block
+	}
+	if newcfg.ZurichBlock != nil {
+		newZurichBlock = newcfg.ZurichBlock.Block
+	}
+	if isForkBlockIncompatible(zurichBlock, newZurichBlock, headNumber) {
+		return newBlockCompatError("Zurich fork block", zurichBlock, newZurichBlock)
 	}
 	if isForkBlockIncompatible(c.MuirGlacierBlock, newcfg.MuirGlacierBlock, headNumber) {
 		return newBlockCompatError("Muir Glacier fork block", c.MuirGlacierBlock, newcfg.MuirGlacierBlock)
@@ -1563,7 +1602,7 @@ type Rules struct {
 	IsByzantium, IsConstantinople, IsPetersburg, IsIstanbul bool
 	// BKC-specific fork rules
 	IsErawan, IsChaophraya, IsChaophrayaBangkok      bool
-	IsLausanne, IsBasel                              bool
+	IsLausanne, IsBasel, IsZurich                    bool
 	IsBerlin, IsLondon                               bool
 	IsMerge, IsShanghai, IsCancun, IsPrague, IsOsaka bool
 	IsAmsterdam, IsUBT                               bool
@@ -1592,6 +1631,7 @@ func (c *ChainConfig) Rules(num *big.Int, isMerge bool, timestamp uint64) Rules 
 		IsChaophrayaBangkok: c.IsChaophrayaBangkok(num),
 		IsLausanne:          c.IsLausanne(num),
 		IsBasel:             c.IsBasel(num),
+		IsZurich:            c.IsZurich(num),
 		IsBerlin:            c.IsBerlin(num),
 		IsEIP2929:           c.IsBerlin(num) && !isUBT,
 		IsLondon:            c.IsLondon(num),
