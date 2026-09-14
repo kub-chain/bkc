@@ -36,9 +36,15 @@ import (
 // drive block propagation through the engine API and do not run this code.
 
 const (
-	lightTimeout  = time.Millisecond       // Time allowance before an announced header is explicitly requested
-	arriveTimeout = 500 * time.Millisecond // Time allowance before an announced block is explicitly requested
-	gatherSlack   = 100 * time.Millisecond // Interval used to collate almost-expired announces with fetches
+	lightTimeout = time.Millisecond // Time allowance before an announced header is explicitly requested
+
+	// An announced hash used to wait arriveTimeout (500ms) plus gatherSlack
+	// (100ms) before the header was requested, then another round trip for the
+	// body. On a 1s chain a hash-only peer therefore finished at 0.7-0.9s and
+	// met block N+1 before N was imported. The wait is cut to 150ms/50ms so the
+	// two round trips still fit inside a single slot.
+	arriveTimeout = 150 * time.Millisecond // Time allowance before an announced block is explicitly requested
+	gatherSlack   = 50 * time.Millisecond  // Interval used to collate almost-expired announces with fetches
 	fetchTimeout  = 5 * time.Second        // Maximum allotted time to return an explicitly requested block
 )
 
