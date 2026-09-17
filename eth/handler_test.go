@@ -328,3 +328,55 @@ func closePeers(peers []*ethPeer) {
 		p.Close()
 	}
 }
+
+// TestSelectBroadcastPeers verifies that every trusted peer receives a full
+// block propagation, and that the square-root sample is drawn from the
+// remaining peers on top of them rather than from the whole set.
+func TestSelectBroadcastPeers(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		peers     int
+		trusted   int
+		wantTotal int
+	}{
+		{name: "no peers", peers: 0, trusted: 0, wantTotal: 0},
+		{name: "no trusted peers", peers: 16, trusted: 0, wantTotal: 4},
+		{name: "all trusted peers", peers: 9, trusted: 9, wantTotal: 9},
+		{name: "mixed", peers: 20, trusted: 4, wantTotal: 8}, // 4 trusted + sqrt(16)
+		{name: "single trusted peer", peers: 1, trusted: 1, wantTotal: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			peers := make([]*ethPeer, tt.peers)
+			isTrusted := make(map[*ethPeer]bool, tt.trusted)
+			for i := range peers {
+				peers[i] = new(ethPeer)
+				if i < tt.trusted {
+					isTrusted[peers[i]] = true
+				}
+			}
+			transfer := selectBroadcastPeers(peers, func(p *ethPeer) bool { return isTrusted[p] })
+			if len(transfer) != tt.wantTotal {
+				t.Errorf("transfer size mismatch: have %d, want %d", len(transfer), tt.wantTotal)
+			}
+			selected := make(map[*ethPeer]bool, len(transfer))
+			for _, peer := range transfer {
+				if selected[peer] {
+					t.Fatalf("peer selected twice")
+				}
+				selected[peer] = true
+			}
+			// Every trusted peer must be in the selection, and the sqrt sample
+			// must come on top of them rather than out of their budget.
+			for peer := range isTrusted {
+				if !selected[peer] {
+					t.Errorf("trusted peer not selected for propagation")
+				}
+			}
+		})
+	}
+}
