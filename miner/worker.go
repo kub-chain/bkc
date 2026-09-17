@@ -33,6 +33,7 @@ import (
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/stateless"
+	"github.com/ethereum/go-ethereum/core/systemcontracts"
 	"github.com/ethereum/go-ethereum/core/txpool"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
@@ -1098,6 +1099,19 @@ func (miner *Miner) prepareWork(ctx context.Context, genParams *generateParams, 
 	if err != nil {
 		log.Error("Failed to create sealing context", "err", err)
 		return nil, err
+	}
+
+	// Install the Cancun/Prague system contracts on the fork boundary block, before
+	// the call below that writes into one of them. Mirrors state_processor.Process.
+	systemcontracts.TryUpdateBuildInSystemContract(miner.chainConfig, header.Number, parent.Time, header.Time, env.state)
+
+	// EIP-2935 / UBT: store the parent block hash in the history storage contract.
+	// Kept on clique, matching state_processor.Process: the contract is EL-internal
+	// and does not require a beacon CL. Both paths must do this or they compute
+	// different state roots and every sealed block is rejected as "invalid merkle
+	// root". EIP-4788 stays skipped on clique, as on the import path.
+	if miner.chainConfig.IsPrague(header.Number, header.Time) || miner.chainConfig.IsUBT(header.Number, header.Time) {
+		core.ProcessParentBlockHash(header.ParentHash, env.evm)
 	}
 
 	return env, nil
