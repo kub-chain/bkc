@@ -34,6 +34,7 @@ import (
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/state"
+	"github.com/ethereum/go-ethereum/core/systemcontracts"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/eth/tracers/logger"
@@ -376,6 +377,11 @@ func (api *API) traceChain(start, end *types.Block, config *TraceConfig, closed 
 			if beaconRoot := next.BeaconRoot(); beaconRoot != nil {
 				core.ProcessBeaconBlockRoot(*beaconRoot, evm)
 			}
+			// Install the system contracts if this block is a fork boundary, before the
+			// call below writes into one of them. Mirrors state_processor.Process; a
+			// re-execution that skipped it would diverge from the canonical state root.
+			systemcontracts.TryUpdateBuildInSystemContract(api.backend.ChainConfig(), next.Number(), block.Time(), next.Time(), statedb)
+
 			// Insert parent hash in history contract.
 			if api.backend.ChainConfig().IsPrague(next.Number(), next.Time()) {
 				core.ProcessParentBlockHash(next.ParentHash(), evm)
@@ -528,6 +534,11 @@ func (api *API) IntermediateRoots(ctx context.Context, hash common.Hash, config 
 	if beaconRoot := block.BeaconRoot(); beaconRoot != nil {
 		core.ProcessBeaconBlockRoot(*beaconRoot, evm)
 	}
+	// Install the system contracts if this block is a fork boundary, before the
+	// call below writes into one of them. Mirrors state_processor.Process; a
+	// re-execution that skipped it would diverge from the canonical state root.
+	systemcontracts.TryUpdateBuildInSystemContract(chainConfig, block.Number(), parent.Time(), block.Time(), statedb)
+
 	if chainConfig.IsPrague(block.Number(), block.Time()) {
 		core.ProcessParentBlockHash(block.ParentHash(), evm)
 	}
@@ -588,6 +599,11 @@ func (api *API) traceBlock(ctx context.Context, block *types.Block, config *Trac
 	if beaconRoot := block.BeaconRoot(); beaconRoot != nil {
 		core.ProcessBeaconBlockRoot(*beaconRoot, evm)
 	}
+	// Install the system contracts if this block is a fork boundary, before the
+	// call below writes into one of them. Mirrors state_processor.Process; a
+	// re-execution that skipped it would diverge from the canonical state root.
+	systemcontracts.TryUpdateBuildInSystemContract(api.backend.ChainConfig(), block.Number(), parent.Time(), block.Time(), statedb)
+
 	if api.backend.ChainConfig().IsPrague(block.Number(), block.Time()) {
 		core.ProcessParentBlockHash(block.ParentHash(), evm)
 	}
@@ -762,6 +778,11 @@ func (api *API) standardTraceBlockToFile(ctx context.Context, block *types.Block
 	if beaconRoot := block.BeaconRoot(); beaconRoot != nil {
 		core.ProcessBeaconBlockRoot(*beaconRoot, evm)
 	}
+	// Install the system contracts if this block is a fork boundary, before the
+	// call below writes into one of them. Mirrors state_processor.Process; a
+	// re-execution that skipped it would diverge from the canonical state root.
+	systemcontracts.TryUpdateBuildInSystemContract(chainConfig, block.Number(), parent.Time(), block.Time(), statedb)
+
 	if chainConfig.IsPrague(block.Number(), block.Time()) {
 		core.ProcessParentBlockHash(block.ParentHash(), evm)
 	}

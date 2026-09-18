@@ -974,6 +974,24 @@ func (c *ChainConfig) IsPrague(num *big.Int, time uint64) bool {
 	return c.IsLondon(num) && isTimestampForked(c.PragueTime, time)
 }
 
+// IsOnPrague reports whether the given block is the first one at or after the
+// Prague fork time, i.e. the boundary block that one-off fork activation work
+// must run on.
+//
+// A timestamp-based fork has no block number to compare against, and blocks
+// rarely land exactly on the fork time, so the boundary can only be identified
+// by looking at the previous block: the first block that is Prague while its
+// predecessor was not. The caller supplies lastBlockTime rather than this
+// reading the parent itself, so a caller that already holds the parent header
+// does not pay for a second lookup.
+func (c *ChainConfig) IsOnPrague(currentBlockNumber *big.Int, lastBlockTime uint64, currentBlockTime uint64) bool {
+	lastBlockNumber := new(big.Int)
+	if currentBlockNumber.Cmp(big.NewInt(1)) >= 0 {
+		lastBlockNumber.Sub(currentBlockNumber, big.NewInt(1))
+	}
+	return !c.IsPrague(lastBlockNumber, lastBlockTime) && c.IsPrague(currentBlockNumber, currentBlockTime)
+}
+
 // IsOsaka returns whether time is either equal to the Osaka fork time or greater.
 func (c *ChainConfig) IsOsaka(num *big.Int, time uint64) bool {
 	return c.IsLondon(num) && isTimestampForked(c.OsakaTime, time)

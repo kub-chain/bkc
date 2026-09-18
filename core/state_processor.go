@@ -18,6 +18,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/big"
 
@@ -25,6 +26,7 @@ import (
 	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/consensus/misc"
 	"github.com/ethereum/go-ethereum/core/state"
+	"github.com/ethereum/go-ethereum/core/systemcontracts"
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
@@ -62,14 +64,14 @@ func (p *StateProcessor) chainConfig() *params.ChainConfig {
 // transactions failed to execute due to insufficient gas it will return an error.
 func (p *StateProcessor) Process(ctx context.Context, block *types.Block, statedb *state.StateDB, cfg vm.Config) (*ProcessResult, error) {
 	var (
-		config     = p.chainConfig()
-		receipts   types.Receipts
-		header     = block.Header()
-		blockHash  = block.Hash()
+		config      = p.chainConfig()
+		receipts    types.Receipts
+		header      = block.Header()
+		blockHash   = block.Hash()
 		blockNumber = block.Number()
-		allLogs    []*types.Log
-		gp         = NewGasPool(block.GasLimit())
-		systemTxs  types.Transactions
+		allLogs     []*types.Log
+		gp          = NewGasPool(block.GasLimit())
+		systemTxs   types.Transactions
 	)
 	var tracingStateDB = vm.StateDB(statedb)
 	if hooks := cfg.Tracer; hooks != nil {
@@ -84,6 +86,16 @@ func (p *StateProcessor) Process(ctx context.Context, block *types.Block, stated
 		context vm.BlockContext
 		signer  = types.MakeSigner(config, header.Number, header.Time)
 	)
+
+	// Install the Cancun/Prague system contracts on the fork boundary block. This
+	// has to happen before the pre-execution system calls below: the very first
+	// Prague block calls into the history contract, and an account with no code
+	// would swallow that call silently.
+	lastBlock := p.chain.GetHeaderByHash(block.ParentHash())
+	if lastBlock == nil {
+		return nil, errors.New("could not get parent block")
+	}
+	systemcontracts.TryUpdateBuildInSystemContract(config, block.Number(), lastBlock.Time, block.Time(), tracingStateDB)
 
 	// Apply pre-execution system calls.
 	context = NewEVMBlockContext(header, p.chain, nil)
