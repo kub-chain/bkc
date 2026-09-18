@@ -95,7 +95,7 @@ func (p *StateProcessor) Process(ctx context.Context, block *types.Block, stated
 	if lastBlock == nil {
 		return nil, errors.New("could not get parent block")
 	}
-	systemcontracts.TryUpdateBuildInSystemContract(config, block.Number(), lastBlock.Time, block.Time(), tracingStateDB)
+	systemcontracts.ApplyUpgrades(config, block.Number(), lastBlock.Time, block.Time(), tracingStateDB, true, systemcontracts.UpgradeContext{})
 
 	// Apply pre-execution system calls.
 	context = NewEVMBlockContext(header, p.chain, nil)

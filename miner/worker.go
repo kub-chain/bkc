@@ -1103,7 +1103,7 @@ func (miner *Miner) prepareWork(ctx context.Context, genParams *generateParams, 
 
 	// Install the Cancun/Prague system contracts on the fork boundary block, before
 	// the call below that writes into one of them. Mirrors state_processor.Process.
-	systemcontracts.TryUpdateBuildInSystemContract(miner.chainConfig, header.Number, parent.Time, header.Time, env.state)
+	systemcontracts.ApplyUpgrades(miner.chainConfig, header.Number, parent.Time, header.Time, env.state, true, systemcontracts.UpgradeContext{})
 
 	// EIP-2935 / UBT: store the parent block hash in the history storage contract.
 	// Kept on clique, matching state_processor.Process: the contract is EL-internal
