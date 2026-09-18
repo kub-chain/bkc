@@ -39,11 +39,11 @@ import (
 	"github.com/ethereum/go-ethereum/consensus/clique/hardfork"
 	"github.com/ethereum/go-ethereum/consensus/clique/hardfork/basel"
 	"github.com/ethereum/go-ethereum/consensus/clique/hardfork/lausanne"
-	"github.com/ethereum/go-ethereum/consensus/clique/hardfork/london"
 	"github.com/ethereum/go-ethereum/consensus/clique/utils"
 	"github.com/ethereum/go-ethereum/consensus/misc"
 	"github.com/ethereum/go-ethereum/consensus/misc/eip1559"
 	"github.com/ethereum/go-ethereum/core/state"
+	"github.com/ethereum/go-ethereum/core/systemcontracts"
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
@@ -1013,18 +1013,20 @@ func (c *Clique) Finalize(chain consensus.ChainHeaderReader, header *types.Heade
 		}
 	}
 
-	if c.config.IsLondon(header.Number) && header.Number.Cmp(c.config.LondonBlock) == 0 {
-		if err := c.applyLondonHardfork(header, statedb, snap.SystemContracts.StakeManager); err != nil {
-			log.Error("Finalize: applyLondonHardfork failed", "err", err)
-			return
-		}
-	}
-
 	if chain.Config().ChaophrayaBlock.Cmp(header.Number) == 0 {
 		log.Info("⭐️ POS Started", "number", header.Number, "validatorContract", validatorContract)
 	}
 
 	cx := chainContext{ChainHeaderReader: chain, clique: c}
+
+	parent := chain.GetHeader(header.ParentHash, header.Number.Uint64()-1)
+	if parent == nil {
+		log.Error("Finalize: parent not found", "number", header.Number)
+		return
+	}
+	systemcontracts.ApplyUpgrades(c.config, header.Number, parent.Time, header.Time, statedb, false,
+		c.londonUpgradeContext(chain, header, parent, snap))
+
 	txs := make([]*types.Transaction, 0)
 	var sysReceipts []*types.Receipt
 
@@ -1052,6 +1054,13 @@ func (c *Clique) Finalize(chain consensus.ChainHeaderReader, header *types.Heade
 		}
 		if err := c.initialSuperNode(validatorId, superNodeAddress, statedb, header, cx, &txs, &sysReceipts, &systemTxs, gasPtr, false, snap); err != nil {
 			log.Error("Finalize: initialSuperNode failed", "err", err)
+			return
+		}
+	}
+
+	if c.config.IsOnLondon(header.Number, parent.Time, header.Time) {
+		if err := c.initializeLondonContract(statedb, header, cx, &txs, &sysReceipts, &systemTxs, gasPtr, false, snap); err != nil {
+			log.Error("Finalize: initializeLondonContract failed", "err", err)
 			return
 		}
 	}
@@ -1104,11 +1113,12 @@ func (c *Clique) FinalizeAndAssemble(ctx context.Context, chain consensus.ChainH
 		}
 	}
 
-	if c.config.IsLondon(header.Number) && header.Number.Cmp(c.config.LondonBlock) == 0 {
-		if err := c.applyLondonHardfork(header, statedb, snap.SystemContracts.StakeManager); err != nil {
-			return nil, err
-		}
+	parent := chain.GetHeader(header.ParentHash, header.Number.Uint64()-1)
+	if parent == nil {
+		return nil, errors.New("parent not found")
 	}
+	systemcontracts.ApplyUpgrades(c.config, header.Number, parent.Time, header.Time, statedb, false,
+		c.londonUpgradeContext(chain, header, parent, snap))
 
 	txs := body.Transactions
 
@@ -1141,6 +1151,12 @@ func (c *Clique) FinalizeAndAssemble(ctx context.Context, chain consensus.ChainH
 			}
 			snap.SystemContracts.OfficialNode = common.Address{}
 			snap.SystemContracts.SuperNode = *contracts[2]
+		}
+
+		if c.config.IsOnLondon(header.Number, parent.Time, header.Time) {
+			if err := c.initializeLondonContract(statedb, header, cx, &newTxs, &newReceipts, nil, &header.GasUsed, true, snap); err != nil {
+				return nil, err
+			}
 		}
 
 		if isSpanCommitmentBlock(chain.Config(), header.Number) {
@@ -1288,21 +1304,6 @@ func (c *Clique) applyBaselHardfork(header *types.Header, state *state.StateDB, 
 	hardfork.ApplyHardfork(state, instruction)
 	log.Info("⭐️ Basel Started", "number", header.Number, "name", instruction.Name, "nextValidatorId", nextValidatorId, "superNodeAddress", superNodeAddress)
 	return nextValidatorId, superNodeAddress, nil
-}
-
-func (c *Clique) applyLondonHardfork(header *types.Header, state *state.StateDB, stakeManager common.Address) error {
-	params := london.LondonParams{
-		StakeManager: stakeManager,
-		LondonBlock:  c.config.LondonBlock,
-	}
-
-	instruction, err := london.New(params)
-	if err != nil {
-		return fmt.Errorf("failed to create london instruction: %v", err)
-	}
-	hardfork.ApplyHardfork(state, instruction)
-	log.Info("⭐️ London Started", "number", header.Number, "name", instruction.Name, "stakeManager", stakeManager)
-	return nil
 }
 
 func (c *Clique) initialSuperNode(validatorId uint64, superNodeAddress common.Address, state *state.StateDB, header *types.Header, chain ctypes.ChainContext,
