@@ -17,6 +17,7 @@
 package params
 
 import (
+	"encoding/json"
 	"math"
 	"math/big"
 	"reflect"
@@ -154,4 +155,137 @@ func TestTimestampCompatError(t *testing.T) {
 
 	require.Equal(t, newTimestampCompatError(errWhat, newUint64(0), newUint64(1681338455)).Error(),
 		"mismatching Shanghai fork timestamp in database (have timestamp 0, want timestamp 1681338455, rewindto timestamp 0)")
+}
+
+// TestZurichBlockPeriod covers the period lookup across the forks that carry one.
+func TestZurichBlockPeriod(t *testing.T) {
+	cfg := &ChainConfig{
+		Clique:      &CliqueConfig{Period: 5, Epoch: 200, Span: 200},
+		BaselBlock:  &BaselConfig{Block: big.NewInt(100), Period: 3},
+		ZurichBlock: &ZurichConfig{Block: big.NewInt(200), Period: 1},
+	}
+	for _, tt := range []struct {
+		number uint64
+		want   uint64
+	}{
+		{number: 0, want: 5},   // genesis Clique period
+		{number: 99, want: 5},  // one block before Basel
+		{number: 100, want: 3}, // Basel activation
+		{number: 199, want: 3}, // one block before Zurich
+		{number: 200, want: 1}, // Zurich activation
+		{number: 5000, want: 1},
+	} {
+		number := new(big.Int).SetUint64(tt.number)
+		if have := cfg.GetBlockPeriod(number); have != tt.want {
+			t.Errorf("block #%d: period %d, want %d", tt.number, have, tt.want)
+		}
+		if have, want := cfg.IsZurich(number), tt.number >= 200; have != want {
+			t.Errorf("block #%d: IsZurich %v, want %v", tt.number, have, want)
+		}
+	}
+
+	// A Zurich entry without a period must not shadow the period in force.
+	noPeriod := &ChainConfig{
+		Clique:      &CliqueConfig{Period: 5},
+		BaselBlock:  &BaselConfig{Block: big.NewInt(100), Period: 3},
+		ZurichBlock: &ZurichConfig{Block: big.NewInt(200)},
+	}
+	if have := noPeriod.GetBlockPeriod(big.NewInt(300)); have != 3 {
+		t.Errorf("Zurich without a period: have %d, want the Basel period 3", have)
+	}
+
+	// Without Clique there is no period to report.
+	noClique := &ChainConfig{ZurichBlock: &ZurichConfig{Block: big.NewInt(0), Period: 1}}
+	if have := noClique.GetBlockPeriod(big.NewInt(1)); have != 0 {
+		t.Errorf("chain without Clique: have %d, want 0", have)
+	}
+}
+
+// TestZurichCompatible checks that a node disagreeing on the stored Zurich fork
+// block refuses to start.
+func TestZurichCompatible(t *testing.T) {
+	stored := &ChainConfig{
+		Clique:      &CliqueConfig{Period: 3},
+		ZurichBlock: &ZurichConfig{Block: big.NewInt(100), Period: 1},
+	}
+	same := &ChainConfig{
+		Clique:      &CliqueConfig{Period: 3},
+		ZurichBlock: &ZurichConfig{Block: big.NewInt(100), Period: 1},
+	}
+	if err := stored.CheckCompatible(same, 150, 0); err != nil {
+		t.Fatalf("identical configs reported incompatible: %v", err)
+	}
+
+	moved := &ChainConfig{
+		Clique:      &CliqueConfig{Period: 3},
+		ZurichBlock: &ZurichConfig{Block: big.NewInt(120), Period: 1},
+	}
+	want := &ConfigCompatError{
+		What:          "Zurich fork block",
+		StoredBlock:   big.NewInt(100),
+		NewBlock:      big.NewInt(120),
+		RewindToBlock: 99,
+	}
+	if err := stored.CheckCompatible(moved, 150, 0); !reflect.DeepEqual(err, want) {
+		t.Errorf("moved fork block:\nerr:  %v\nwant: %v", err, want)
+	}
+
+	// Dropping the entry is just as incompatible.
+	dropped := &ChainConfig{Clique: &CliqueConfig{Period: 3}}
+	if err := stored.CheckCompatible(dropped, 150, 0); err == nil {
+		t.Error("dropped fork entry reported compatible")
+	}
+
+	// Ahead of the head the fork may still move.
+	if err := stored.CheckCompatible(moved, 50, 0); err != nil {
+		t.Errorf("fork move ahead of head reported incompatible: %v", err)
+	}
+}
+
+// TestZurichGenesisJSON covers the genesis wiring: a zurichBlock entry decodes,
+// keeps the fork ordering valid and round-trips.
+func TestZurichGenesisJSON(t *testing.T) {
+	const spec = `{
+		"chainId": 25925,
+		"homesteadBlock": 0,
+		"eip150Block": 0,
+		"eip155Block": 0,
+		"eip158Block": 0,
+		"byzantiumBlock": 0,
+		"constantinopleBlock": 0,
+		"petersburgBlock": 0,
+		"istanbulBlock": 0,
+		"baselBlock": {"block": 100, "period": 3},
+		"zurichBlock": {"block": 200, "period": 1},
+		"berlinBlock": 300,
+		"londonBlock": 300,
+		"clique": {"period": 5, "epoch": 200, "span": 200}
+	}`
+	var cfg ChainConfig
+	if err := json.Unmarshal([]byte(spec), &cfg); err != nil {
+		t.Fatalf("failed to decode chain config: %v", err)
+	}
+	if cfg.ZurichBlock == nil || cfg.ZurichBlock.Block.Cmp(big.NewInt(200)) != 0 || cfg.ZurichBlock.Period != 1 {
+		t.Fatalf("zurichBlock decoded as %+v", cfg.ZurichBlock)
+	}
+	if err := cfg.CheckConfigForkOrder(); err != nil {
+		t.Errorf("fork ordering rejected: %v", err)
+	}
+	if have := cfg.GetBlockPeriod(big.NewInt(250)); have != 1 {
+		t.Errorf("period after the fork: have %d, want 1", have)
+	}
+
+	// Re-encoding must keep the entry, so a stored config and one loaded from
+	// genesis compare equal.
+	blob, err := json.Marshal(&cfg)
+	if err != nil {
+		t.Fatalf("failed to encode chain config: %v", err)
+	}
+	var back ChainConfig
+	if err := json.Unmarshal(blob, &back); err != nil {
+		t.Fatalf("failed to decode re-encoded chain config: %v", err)
+	}
+	if err := cfg.CheckCompatible(&back, 250, 0); err != nil {
+		t.Errorf("round-tripped config reported incompatible: %v", err)
+	}
 }

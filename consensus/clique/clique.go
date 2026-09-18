@@ -781,6 +781,7 @@ func (c *Clique) verifySealPoS(snap *Snapshot, header *types.Header, parents []*
 	}
 	return nil
 }
+
 // Prepare implements consensus.Engine, preparing all the consensus fields of the
 // header for running the transactions on top.
 func (c *Clique) Prepare(chain consensus.ChainHeaderReader, header *types.Header) error {
@@ -909,10 +910,19 @@ func (c *Clique) Prepare(chain consensus.ChainHeaderReader, header *types.Header
 		header.MixDigest = common.Hash{}
 	}
 
-	header.Time = parent.Time + c.config.GetBlockPeriod(header.Number)
+	period := c.config.GetBlockPeriod(header.Number)
+	header.Time = parent.Time + period
 
 	if wasSlashed, err := c.isPreviousBlockSlashed(chain, snap, parent, header); err == nil && wasSlashed {
-		header.Time += 2
+		// Pre-Zurich the penalty is an absolute 2s, deliberately kept because the
+		// blocks on the live chain carry it. From Zurich it is one block period, so
+		// the chain idles exactly one slot at any period: the absolute 2s would
+		// leave two whole slots idle at a 1s period.
+		if c.config.IsZurich(header.Number) {
+			header.Time += period
+		} else {
+			header.Time += 2
+		}
 	}
 
 	if header.Time < uint64(time.Now().Unix()) {
@@ -1435,7 +1445,16 @@ func (c *Clique) Seal(chain consensus.ChainHeaderReader, block *types.Block, res
 	delay := time.Until(time.Unix(int64(header.Time), 0))
 	slashed := false
 	if chain.Config().IsChaophraya(header.Number) {
-		if isNoturnDifficulty(header.Difficulty) {
+		// The jitter exists so that two backups do not release at the same
+		// instant, the loser seeing the winner's block and standing down. From
+		// Zurich there is never more than one: Basel moved the official-node slot
+		// to the super-node, so parseSpanExtra zeroes OfficialNode on every span
+		// boundary, and the out-of-turn check further down lets nobody but
+		// OfficialNode/SuperNode publish. With a single producer the jitter has
+		// nothing to separate - it is 0-500ms spent on every backup block, half a
+		// slot at a 1s period - and dropping it makes the release deterministic,
+		// which is what the out-of-turn wait window below has to be tuned against.
+		if isNoturnDifficulty(header.Difficulty) && !chain.Config().IsZurich(header.Number) {
 			delay += time.Duration(rand.Int63n(int64(wiggleTime)))
 		}
 		sctx := context.Background()
@@ -1480,7 +1499,16 @@ func (c *Clique) Seal(chain consensus.ChainHeaderReader, block *types.Block, res
 		// Post-Chaophraya: out-of-turn or slashed-inturn sealing waits an extra window,
 		// after which only OfficialNode/SuperNode are permitted to publish the block.
 		if chain.Config().IsChaophraya(header.Number) && (!isInturnDifficulty(header.Difficulty) || slashed) {
+			// The window has to outlast the slot the in-turn signer still owns, so
+			// from Zurich it is one block period rather than an absolute 2s: at a 1s
+			// period the constant idles two whole slots on every block the in-turn
+			// signer misses. A slashed in-turn signer never publishes at all - the
+			// check below blocks it on its own node - so nothing can arrive late and
+			// the window stays zero.
 			waitTime := 2 * time.Second
+			if chain.Config().IsZurich(header.Number) {
+				waitTime = time.Duration(chain.Config().GetBlockPeriod(header.Number)) * time.Second
+			}
 			if slashed {
 				waitTime = 0
 			}
