@@ -136,6 +136,18 @@ const (
 	ElasticityMultiplier     = 2           // Bounds the maximum gas limit an EIP-1559 block may have.
 	InitialBaseFee           = 30000000000 // Initial base fee for EIP-1559 blocks.
 
+	// KIP-1559 seed values, written into StakeManagerStorage at the London fork.
+	//
+	// These are starting values, not protocol constants: after the fork the
+	// committee changes them on chain and the engine reads them back from the
+	// contract every block, which is why they are kept apart from the EIP-1559
+	// constants above even where the numbers happen to agree.
+	KIP1559ElasticityMultiplier     = 1           // Gas target equals the gas limit, leaving block capacity as it was before the fork.
+	KIP1559BaseFee                  = 30000000000 // 30 Gwei.
+	KIP1559BurnCap                  = 0           // 0 means burning is uncapped.
+	KIP1559BurnRatio                = 150         // 15.0%, in hundredths of a percent.
+	KIP1559BaseFeeChangeDenominator = 100         // Bounds the base fee to roughly 1% of change per block.
+
 	MaxCodeSize              = 24576                    // Maximum bytecode to permit for a contract
 	MaxInitCodeSize          = 2 * MaxCodeSize          // Maximum initcode to permit in a creation transaction and create instructions
 	MaxCodeSizeAmsterdam     = 32768                    // Maximum bytecode to permit for a contract post Amsterdam

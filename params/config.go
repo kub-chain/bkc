@@ -954,6 +954,16 @@ func (c *ChainConfig) IsLondon(num *big.Int) bool {
 	return isBlockForked(c.LondonBlock, num)
 }
 
+// IsOnLondon reports whether num is the London fork block itself, i.e. the
+// boundary block that one-off fork activation work must run on.
+//
+// London is a block-number fork, so unlike IsOnPrague the boundary is exact and
+// needs no look at the parent. The signature still carries the timestamps so
+// this can sit in the same upgrade table as the timestamp-based forks.
+func (c *ChainConfig) IsOnLondon(num *big.Int, lastBlockTime uint64, blockTime uint64) bool {
+	return c.LondonBlock != nil && num != nil && c.LondonBlock.Cmp(num) == 0
+}
+
 // IsArrowGlacier returns whether num is either equal to the Arrow Glacier (EIP-4345) fork block or greater.
 func (c *ChainConfig) IsArrowGlacier(num *big.Int) bool {
 	return isBlockForked(c.ArrowGlacierBlock, num)
