@@ -982,3 +982,47 @@ func (cc *ContractClient) GetTotalBurned(ctx context.Context, header *types.Head
 	}
 	return ret0, nil
 }
+
+// InitKIP1559Params seeds the KIP-1559 parameters at the London fork.
+//
+// The call goes to StakeManager, not to StakeManagerStorage where the values
+// actually live. The storage setters are onlyStakeManager and a contract has no
+// key to sign a transaction with, so the client cannot reach them directly;
+// StakeManager exposes initKIP1559 under onlyCoinbase and forwards.
+//
+// Shaped after InitialSuperNode, the Basel equivalent: a system transaction
+// signed by the block producer. Sending it as a transaction rather than a bare
+// EVM message is what leaves a receipt and a KIP1559Initialized log for indexers
+// to follow, since the fork is applied by the client and never appears as a user
+// transaction.
+//
+// Every value is active from the fork block itself.
+func (cc *ContractClient) InitKIP1559Params(
+	stakeManager common.Address,
+	state *state.StateDB,
+	header *types.Header,
+	chain ctypes.ChainContext,
+	txs *[]*types.Transaction, receipts *[]*types.Receipt,
+	receivedTxs *[]*types.Transaction, usedGas *uint64, mining bool,
+) error {
+	method := "initKIP1559"
+	activeFrom := new(big.Int).Set(header.Number)
+	data, err := cc.stakeManagerABI.Pack(method,
+		big.NewInt(params.KIP1559ElasticityMultiplier),
+		big.NewInt(params.KIP1559BaseFee),
+		big.NewInt(params.KIP1559BaseFeeChangeDenominator),
+		uint16(params.KIP1559BurnRatio),
+		big.NewInt(params.KIP1559BurnCap),
+		activeFrom,
+	)
+	if err != nil {
+		log.Error("Unable to pack tx for initKIP1559", "error", err)
+		return err
+	}
+	msg := getSystemMessage(header.Coinbase, stakeManager, data, common.Big0)
+	if err := cc.applyTransaction(msg, state, header, chain, txs, receipts, receivedTxs, usedGas, mining); err != nil {
+		return err
+	}
+	log.Info("Seeded KIP-1559 parameters", "number", header.Number, "stakeManager", stakeManager)
+	return nil
+}

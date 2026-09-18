@@ -107,4 +107,11 @@ type ContractClient interface {
 
 	// Call for total burned
 	GetTotalBurned(ctx context.Context, header *types.Header, stakeManager common.Address) (*big.Int, error)
+
+	// Seed the KIP-1559 parameters at the London fork, as a system transaction
+	// so the activation leaves a receipt and an event
+	InitKIP1559Params(stakeManager common.Address,
+		state *state.StateDB, header *types.Header, chain ctypes.ChainContext,
+		txs *[]*types.Transaction, receipts *[]*types.Receipt,
+		receivedTxs *[]*types.Transaction, usedGas *uint64, mining bool) error
 }
