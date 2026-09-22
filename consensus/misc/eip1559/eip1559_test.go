@@ -55,6 +55,17 @@ func config() *params.ChainConfig {
 	return config
 }
 
+// configWithElasticity is config with the elasticity pinned, for the cases that
+// need a gas target below the gas limit. copyConfig leaves the EIP-1559 fields
+// zero, so config() alone runs at the chain default, which on this chain is an
+// elasticity of 1 -- the target is then the whole gas limit and a block can
+// never exceed it.
+func configWithElasticity(elasticity uint64) *params.ChainConfig {
+	config := config()
+	config.ElasticityMultiplier = elasticity
+	return config
+}
+
 // TestBlockGasLimits tests the gasLimit checks for blocks both across
 // the EIP-1559 boundary and post-1559 blocks
 func TestBlockGasLimits(t *testing.T) {
@@ -66,12 +77,15 @@ func TestBlockGasLimits(t *testing.T) {
 		gasLimit  uint64
 		ok        bool
 	}{
-		// Transitions from non-london to london
-		{10000000, 4, 20000000, true},  // No change
-		{10000000, 4, 20019530, true},  // Upper limit
-		{10000000, 4, 20019531, false}, // Upper +1
-		{10000000, 4, 19980470, true},  // Lower limit
-		{10000000, 4, 19980469, false}, // Lower limit -1
+		// Transitions from non-london to london. The gas limit is rescaled by the
+		// elasticity so that the gas target carries over unchanged; at an
+		// elasticity of 1 the target already is the whole gas limit, so nothing
+		// is rescaled and the usual per-block bound applies (parent/1024).
+		{10000000, 4, 10000000, true},  // No change
+		{10000000, 4, 10009764, true},  // Upper limit
+		{10000000, 4, 10009765, false}, // Upper +1
+		{10000000, 4, 9990236, true},   // Lower limit
+		{10000000, 4, 9990235, false},  // Lower limit -1
 		// London to London
 		{20000000, 5, 20000000, true},
 		{20000000, 5, 20019530, true},  // Upper limit
@@ -108,14 +122,22 @@ func TestBlockGasLimits(t *testing.T) {
 // TestCalcBaseFee assumes all blocks are 1559-blocks
 func TestCalcBaseFee(t *testing.T) {
 	tests := []struct {
+		elasticity      uint64
 		parentBaseFee   int64
 		parentGasLimit  uint64
 		parentGasUsed   uint64
 		expectedBaseFee int64
 	}{
-		{params.InitialBaseFee, 20000000, 10000000, params.InitialBaseFee}, // usage == target
-		{params.InitialBaseFee, 20000000, 9000000, params.InitialBaseFee},  // usage below target (clamped to BaseFee floor)
-		{params.InitialBaseFee, 20000000, 11000000, 60000000000},           // usage above target (delta floor = BaseFee)
+		// At an elasticity of 1 the target is the whole gas limit, so a block can
+		// never exceed it: the base fee only ever falls, and it cannot fall below
+		// the configured floor, so in practice it does not move.
+		{1, params.InitialBaseFee, 20000000, 20000000, params.InitialBaseFee}, // usage == target
+		{1, params.InitialBaseFee, 20000000, 10000000, params.InitialBaseFee}, // below target, held at the floor
+		// At an elasticity of 2 the target is half the limit, so a block past it
+		// raises the fee: 30 gwei * (11M-10M)/10M / 100.
+		{2, params.InitialBaseFee, 20000000, 10000000, params.InitialBaseFee}, // usage == target
+		{2, params.InitialBaseFee, 20000000, 9000000, params.InitialBaseFee},  // below target, held at the floor
+		{2, params.InitialBaseFee, 20000000, 11000000, 30030000000},           // above target
 	}
 	for i, test := range tests {
 		parent := &types.Header{
@@ -124,7 +146,7 @@ func TestCalcBaseFee(t *testing.T) {
 			GasUsed:  test.parentGasUsed,
 			BaseFee:  big.NewInt(test.parentBaseFee),
 		}
-		if have, want := CalcBaseFee(config(), parent), big.NewInt(test.expectedBaseFee); have.Cmp(want) != 0 {
+		if have, want := CalcBaseFee(configWithElasticity(test.elasticity), parent), big.NewInt(test.expectedBaseFee); have.Cmp(want) != 0 {
 			t.Errorf("test %d: have %d  want %d, ", i, have, want)
 		}
 	}

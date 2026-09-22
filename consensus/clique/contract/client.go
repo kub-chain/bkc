@@ -1008,11 +1008,11 @@ func (cc *ContractClient) InitKIP1559Params(
 	method := "initKIP1559"
 	activeFrom := new(big.Int).Set(header.Number)
 	data, err := cc.stakeManagerABI.Pack(method,
-		big.NewInt(params.KIP1559ElasticityMultiplier),
-		big.NewInt(params.KIP1559BaseFee),
-		big.NewInt(params.KIP1559BaseFeeChangeDenominator),
-		uint16(params.KIP1559BurnRatio),
-		big.NewInt(params.KIP1559BurnCap),
+		big.NewInt(params.ElasticityMultiplier),
+		big.NewInt(params.InitialBaseFee),
+		big.NewInt(params.BaseFeeChangeDenominator),
+		uint16(params.BurnRatio),
+		big.NewInt(params.BurnCap),
 		activeFrom,
 	)
 	if err != nil {
