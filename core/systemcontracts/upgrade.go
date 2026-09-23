@@ -196,7 +196,16 @@ func applyUpgrade(upgrade *Upgrade, blockNumber *big.Int, blockTime uint64, stat
 			continue
 		}
 		statedb.SetCode(addr, cfg.Code, tracing.CodeChangeGenesis)
-		statedb.SetNonce(addr, 1, tracing.NonceChangeNewContract)
+		// Only a contract this fork brings into existence gets the genesis nonce of
+		// 1. One upgraded in place keeps whatever nonce it has already reached --
+		// rewinding it would let a later CREATE from that account recompute an
+		// address that already holds code, which reverts with
+		// ErrContractAddressCollision from then on. The older BKC hard forks that
+		// replace this same bytecode (Lausanne, Basel, via hardfork.ApplyHardfork)
+		// never write the nonce at all for exactly this reason.
+		if statedb.GetNonce(addr) == 0 {
+			statedb.SetNonce(addr, 1, tracing.NonceChangeNewContract)
+		}
 		logger.Info("Installed system contract", "address", addr, "reason", cfg.Reason)
 	}
 }
