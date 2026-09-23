@@ -1093,29 +1093,34 @@ func (c *Clique) Finalize(chain consensus.ChainHeaderReader, header *types.Heade
 
 // FinalizeAndAssemble implements consensus.Engine, ensuring no uncles are set,
 // nor block rewards given, and returns the final block.
-func (c *Clique) FinalizeAndAssemble(ctx context.Context, chain consensus.ChainHeaderReader, header *types.Header, statedb *state.StateDB, body *types.Body, receipts []*types.Receipt) (*types.Block, error) {
+//
+// The returned receipts are not the ones passed in: post-Chaophraya this appends
+// system transactions of its own, and their receipts are part of the block's
+// ReceiptHash. The caller has to persist what comes back, or a node that mines
+// such a block would store fewer receipts than the block claims to have.
+func (c *Clique) FinalizeAndAssemble(ctx context.Context, chain consensus.ChainHeaderReader, header *types.Header, statedb *state.StateDB, body *types.Body, receipts []*types.Receipt) (*types.Block, []*types.Receipt, error) {
 	// Empty withdrawals (nil or zero-length slice) are accepted post-Shanghai so the
 	// header's WithdrawalsHash can be set to EmptyWithdrawalsHash. Non-empty lists are
 	// rejected because clique has no beacon CL to source validator withdrawals from.
 	if len(body.Withdrawals) > 0 {
-		return nil, errors.New("clique does not support non-empty withdrawals")
+		return nil, nil, errors.New("clique does not support non-empty withdrawals")
 	}
 
 	snap, err := c.snapshot(chain, header.Number.Uint64()-1, header.ParentHash, nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	if c.config.IsLausanne(header.Number) && header.Number.Cmp(c.config.LausanneBlock) == 0 {
 		err := c.applyLausanneHardfork(header, statedb, snap.SystemContracts.StakeManager, snap.SystemContracts.SlashManager)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
 	parent := chain.GetHeader(header.ParentHash, header.Number.Uint64()-1)
 	if parent == nil {
-		return nil, errors.New("parent not found")
+		return nil, nil, errors.New("parent not found")
 	}
 	systemcontracts.ApplyUpgrades(c.config, header.Number, parent.Time, header.Time, statedb, false,
 		c.londonUpgradeContext(chain, header, parent, snap))
@@ -1132,10 +1137,10 @@ func (c *Clique) FinalizeAndAssemble(ctx context.Context, chain consensus.ChainH
 		if c.config.IsBasel(header.Number) && header.Number.Cmp(c.config.BaselBlock.Block) == 0 {
 			validatorId, superNodeAddress, err := c.applyBaselHardfork(header, statedb, snap.SystemContracts.StakeManager, snap.SystemContracts.SlashManager)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			if err := c.initialSuperNode(validatorId, superNodeAddress, statedb, header, cx, &newTxs, &newReceipts, nil, &header.GasUsed, true, snap); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 
@@ -1155,13 +1160,13 @@ func (c *Clique) FinalizeAndAssemble(ctx context.Context, chain consensus.ChainH
 
 		if c.config.IsOnLondon(header.Number, parent.Time, header.Time) {
 			if err := c.initializeLondonContract(statedb, header, cx, &newTxs, &newReceipts, nil, &header.GasUsed, true, snap); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 
 		if isSpanCommitmentBlock(chain.Config(), header.Number) {
 			if err := c.commitSpan(c.val, statedb, header, cx, &newTxs, &newReceipts, nil, &header.GasUsed, true); err != nil {
-				return nil, errInvalidSpan
+				return nil, nil, errInvalidSpan
 			}
 		}
 
@@ -1169,12 +1174,12 @@ func (c *Clique) FinalizeAndAssemble(ctx context.Context, chain consensus.ChainH
 			inturnSigner := snap.getInturnSigner(header.Number.Uint64())
 			log.Debug("🗡️  Slashing validator (FinalizeAndAssemble)", "signer", inturnSigner, "number", header.Number)
 			if err := c.slash(inturnSigner, chain, statedb, header, cx, &newTxs, &newReceipts, nil, &header.GasUsed, true, snap); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 
 		if err := c.distributeIncoming(c.val, statedb, header, cx, &newTxs, &newReceipts, nil, &header.GasUsed, true, snap); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 
 		txs = append(txs, newTxs...)
@@ -1194,7 +1199,7 @@ func (c *Clique) FinalizeAndAssemble(ctx context.Context, chain consensus.ChainH
 	if chain.Config().IsShanghai(header.Number, header.Time) {
 		withdrawals = types.Withdrawals{}
 	}
-	return types.NewBlock(header, &types.Body{Transactions: txs, Withdrawals: withdrawals}, receipts, trie.NewStackTrie(nil)), nil
+	return types.NewBlock(header, &types.Body{Transactions: txs, Withdrawals: withdrawals}, receipts, trie.NewStackTrie(nil)), receipts, nil
 }
 
 // Authorize injects a private key into the consensus engine to mint new blocks

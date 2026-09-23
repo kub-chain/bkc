@@ -104,9 +104,14 @@ type Engine interface {
 	// FinalizeAndAssemble runs any post-transaction state modifications (e.g. block
 	// rewards or process withdrawals) and assembles the final block.
 	//
-	// Note: The block header and state database might be updated to reflect any
-	// consensus rules that happen at finalization (e.g. block rewards).
-	FinalizeAndAssemble(ctx context.Context, chain ChainHeaderReader, header *types.Header, state *state.StateDB, body *types.Body, receipts []*types.Receipt) (*types.Block, error)
+	// The receipts are returned as well as the block, because an engine may append
+	// system transactions of its own here -- clique does, at a hard fork and at a
+	// span boundary. Those transactions and their receipts are committed to the
+	// block's ReceiptHash, so the caller has to persist the returned slice rather
+	// than the one it passed in, or a node that mines such a block stores fewer
+	// receipts than the block claims to have. The returned slice is the passed-in
+	// one when the engine appends nothing.
+	FinalizeAndAssemble(ctx context.Context, chain ChainHeaderReader, header *types.Header, state *state.StateDB, body *types.Body, receipts []*types.Receipt) (*types.Block, []*types.Receipt, error)
 
 	// Seal generates a new sealing request for the given input block and pushes
 	// the result into the given channel.

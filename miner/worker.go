@@ -1000,7 +1000,11 @@ func (miner *Miner) generateWork(ctx context.Context, genParam *generateParams, 
 	}
 
 	finalizeStart := time.Now()
-	block, err := miner.engine.FinalizeAndAssemble(ctx, miner.chain, work.header, work.state, &body, work.receipts)
+	// The receipts that come back include the ones for any system transactions the
+	// engine appended, which work.receipts does not have. They are what the block's
+	// ReceiptHash commits to, so they are what has to be persisted -- see the note
+	// on fees below for why work.receipts is still the right input there.
+	block, receipts, err := miner.engine.FinalizeAndAssemble(ctx, miner.chain, work.header, work.state, &body, work.receipts)
 	if err != nil {
 		return &newPayloadResult{err: err}
 	}
@@ -1011,7 +1015,7 @@ func (miner *Miner) generateWork(ctx context.Context, genParam *generateParams, 
 		phases:   phases,
 		sidecars: work.sidecars,
 		stateDB:  work.state,
-		receipts: work.receipts,
+		receipts: receipts,
 		requests: nil, // Clique has no beacon CL; EIP-6110/7002/7251 requests are never collected
 		witness:  work.witness,
 	}
