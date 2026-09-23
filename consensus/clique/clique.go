@@ -1024,8 +1024,15 @@ func (c *Clique) Finalize(chain consensus.ChainHeaderReader, header *types.Heade
 		log.Error("Finalize: parent not found", "number", header.Number)
 		return
 	}
-	systemcontracts.ApplyUpgrades(c.config, header.Number, parent.Time, header.Time, statedb, false,
-		c.londonUpgradeContext(chain, header, parent, snap))
+	upgradeCtx, err := c.londonUpgradeContext(chain, header, parent, snap)
+	if err != nil {
+		// Finalize cannot report an error through the consensus.Engine interface,
+		// so the block will fail later as a state-root mismatch. Name the real
+		// cause here, because that mismatch says nothing about it.
+		log.Error("Finalize: londonUpgradeContext failed", "number", header.Number, "err", err)
+		return
+	}
+	systemcontracts.ApplyUpgrades(c.config, header.Number, parent.Time, header.Time, statedb, false, upgradeCtx)
 
 	txs := make([]*types.Transaction, 0)
 	var sysReceipts []*types.Receipt
@@ -1122,8 +1129,20 @@ func (c *Clique) FinalizeAndAssemble(ctx context.Context, chain consensus.ChainH
 	if parent == nil {
 		return nil, nil, errors.New("parent not found")
 	}
-	systemcontracts.ApplyUpgrades(c.config, header.Number, parent.Time, header.Time, statedb, false,
-		c.londonUpgradeContext(chain, header, parent, snap))
+	// Gated exactly as Finalize gates itself. Finalize returns at the top when the
+	// chain is pre-Chaophraya or no contract client has been injected yet, so
+	// applying the upgrade here unconditionally would have the miner install the
+	// V4 bytecode on a block every importing node leaves alone -- the sealed block
+	// would then be rejected network-wide as an invalid merkle root. It also keeps
+	// londonUpgradeContext away from a nil contract client, which Finalize is
+	// already protected from.
+	if chain.Config().IsChaophraya(header.Number) && c.contractClient != nil {
+		upgradeCtx, err := c.londonUpgradeContext(chain, header, parent, snap)
+		if err != nil {
+			return nil, nil, err
+		}
+		systemcontracts.ApplyUpgrades(c.config, header.Number, parent.Time, header.Time, statedb, false, upgradeCtx)
+	}
 
 	txs := body.Transactions
 
