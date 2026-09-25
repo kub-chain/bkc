@@ -756,6 +756,32 @@ func (c *ChainConfig) Description() string {
 	banner += fmt.Sprintf(" - Constantinople:              #%-8v\n", c.ConstantinopleBlock)
 	banner += fmt.Sprintf(" - Petersburg:                  #%-8v\n", c.PetersburgBlock)
 	banner += fmt.Sprintf(" - Istanbul:                    #%-8v\n", c.IstanbulBlock)
+	// BKC's own forks sit between Istanbul and Berlin. They are all optional, so
+	// only the ones a chain actually schedules are listed, and they appear in the
+	// order CheckConfigForkOrder enforces. Without these the banner describes an
+	// Ethereum chain that does not exist: on BKC every fork after Istanbul is one
+	// of these, and an operator reading the log could not tell which of them the
+	// node had active.
+	if c.ErawanBlock != nil {
+		banner += fmt.Sprintf(" - Erawan:                      #%-8v\n", c.ErawanBlock)
+	}
+	if c.ChaophrayaBlock != nil {
+		banner += fmt.Sprintf(" - Chaophraya:                  #%-8v\n", c.ChaophrayaBlock)
+	}
+	if c.ChaophrayaBangkokBlock != nil {
+		banner += fmt.Sprintf(" - Chaophraya Bangkok:          #%-8v\n", c.ChaophrayaBangkokBlock)
+	}
+	if c.LausanneBlock != nil {
+		banner += fmt.Sprintf(" - Lausanne:                    #%-8v\n", c.LausanneBlock)
+	}
+	// Basel and Zurich carry a block period alongside the block number, so show it:
+	// it is the one thing about them an operator is likely to be checking.
+	if c.BaselBlock != nil && c.BaselBlock.Block != nil {
+		banner += fmt.Sprintf(" - Basel:                       #%-8v (block period %ds)\n", c.BaselBlock.Block, c.BaselBlock.Period)
+	}
+	if c.ZurichBlock != nil && c.ZurichBlock.Block != nil {
+		banner += fmt.Sprintf(" - Zurich:                      #%-8v (block period %ds)\n", c.ZurichBlock.Block, c.ZurichBlock.Period)
+	}
 	if c.MuirGlacierBlock != nil {
 		banner += fmt.Sprintf(" - Muir Glacier:                #%-8v\n", c.MuirGlacierBlock)
 	}
@@ -803,8 +829,32 @@ func (c *ChainConfig) Description() string {
 	if c.UBTTime != nil {
 		banner += fmt.Sprintf(" - UBT:                         @%-10v blob: (%s)\n", *c.UBTTime, c.BlobScheduleConfig.UBT)
 	}
-	banner += fmt.Sprintf("\nAll fork specifications can be found at https://ethereum.github.io/execution-specs/src/ethereum/forks/\n")
+	// KIP-1559 is what London means on BKC, and the numbers below are only the
+	// seed: the London block writes them into StakeManagerStorage and from the
+	// next block on the engine reads whatever the committee has set on chain. So
+	// they describe how the fee market starts, not how it is running now -- an
+	// operator comparing a node against the chain needs to know which of the two
+	// this line is.
+	if c.LondonBlock != nil {
+		banner += "\nKIP-1559 seed values (written at the London block; governed on chain afterwards):\n"
+		banner += fmt.Sprintf(" - Elasticity multiplier:       %v\n", ElasticityMultiplier)
+		banner += fmt.Sprintf(" - Base fee:                    %v wei\n", InitialBaseFee)
+		banner += fmt.Sprintf(" - Base fee change denominator: %v\n", BaseFeeChangeDenominator)
+		banner += fmt.Sprintf(" - Burn ratio:                  %v (hundredths of a percent)\n", BurnRatio)
+		banner += fmt.Sprintf(" - Burn cap:                    %v%s\n", BurnCap, burnCapNote(BurnCap))
+	}
+
+	banner += "\nAll fork specifications can be found at https://ethereum.github.io/execution-specs/src/ethereum/forks/\n"
 	return banner
+}
+
+// burnCapNote spells out the one value of the burn cap that does not mean what
+// it reads as: zero is not "burn nothing", it is "do not cap the burn".
+func burnCapNote(cap uint64) string {
+	if cap == 0 {
+		return " (uncapped)"
+	}
+	return " wei"
 }
 
 // BlobConfig specifies the target and max blobs per block for the associated fork.
