@@ -386,7 +386,7 @@ func (mr *MockContractClientMockRecorder) GetValidatorInfoValidatorShareContract
 }
 
 // InitKIP1559Params mocks base method.
-func (m *MockContractClient) InitKIP1559Params(arg0 common.Address, arg1 *state.StateDB, arg2 *types.Header, arg3 ctypes.ChainContext, arg4, arg5, arg6 interface{}, arg7 *uint64, arg8 bool) error {
+func (m *MockContractClient) InitKIP1559Params(arg0 common.Address, arg1 *state.StateDB, arg2 *types.Header, arg3 ctypes.ChainContext, arg4 *[]*types.Transaction, arg5 *[]*types.Receipt, arg6 *[]*types.Transaction, arg7 *uint64, arg8 bool) error {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "InitKIP1559Params", arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8)
 	ret0, _ := ret[0].(error)
