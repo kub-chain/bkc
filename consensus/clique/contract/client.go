@@ -685,6 +685,16 @@ func (cc *ContractClient) applyTransaction(
 		*receivedTxs = (*receivedTxs)[1:]
 	}
 	state.SetTxContext(expectedTx.Hash(), len(*txs))
+	// Reset the EIP-2929 access list (and EIP-1153 transient storage) the way a
+	// regular transaction does in core.StateTransition. Without this, addresses
+	// warmed by earlier txs in the block stay warm, so the system tx is charged
+	// less gas when sealing than when the same tx is replayed or traced. The
+	// coinbase is resolved the same way applyMessage's EVM resolves it (the
+	// recovered signer pre-Erawan, header.Coinbase after), so the warmed address
+	// matches the one the EVM sees.
+	coinbase := core.NewEVMBlockContext(header, chainContext, nil).Coinbase
+	rules := cc.config.Rules(header.Number, false, header.Time)
+	state.Prepare(rules, msg.From(), coinbase, msg.To(), vm.ActivePrecompiles(rules), nil)
 	gasUsed, err := applyMessage(msg, state, header, cc.config, chainContext)
 	if err != nil {
 		return err
