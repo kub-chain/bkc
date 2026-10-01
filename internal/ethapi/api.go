@@ -129,6 +129,11 @@ func (api *EthereumAPI) FeeHistory(ctx context.Context, blockCount math.HexOrDec
 			results.BaseFee[i] = (*hexutil.Big)(v)
 		}
 	}
+	// Clique (BKC) has no blobs: its headers carry zero blob fields by rule, so
+	// report the blob fee market as absent rather than a meaningless 1 wei / 0%.
+	if noBlobs(api.b.ChainConfig()) {
+		return results, nil
+	}
 	if blobBaseFee != nil {
 		results.BlobBaseFee = make([]*hexutil.Big, len(blobBaseFee))
 		for i, v := range blobBaseFee {
@@ -141,9 +146,19 @@ func (api *EthereumAPI) FeeHistory(ctx context.Context, blockCount math.HexOrDec
 	return results, nil
 }
 
-// BlobBaseFee returns the base fee for blob gas at the current head.
+// BlobBaseFee returns the base fee for blob gas at the current head, or nil on a
+// chain without blobs (clique).
 func (api *EthereumAPI) BlobBaseFee(ctx context.Context) *hexutil.Big {
+	if noBlobs(api.b.ChainConfig()) {
+		return nil
+	}
 	return (*hexutil.Big)(api.b.BlobBaseFee(ctx))
+}
+
+// noBlobs reports whether the chain has no blob fee market. Clique (BKC) headers
+// must carry zero blob fields, so blob transactions can never be included.
+func noBlobs(config *params.ChainConfig) bool {
+	return config.Clique != nil
 }
 
 // Syncing returns false in case the node is currently not syncing with the network. It can be up-to-date or has not
