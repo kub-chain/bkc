@@ -33,6 +33,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/internal/telemetry"
 	"github.com/ethereum/go-ethereum/params"
+	"github.com/holiman/uint256"
 )
 
 // StateProcessor is a basic Processor, which takes care of transitioning
@@ -369,4 +370,86 @@ func onSystemCallStart(tracer *tracing.Hooks, ctx *tracing.VMContext) {
 	} else if tracer.OnSystemCallStart != nil {
 		tracer.OnSystemCallStart()
 	}
+}
+
+// IsPoSASystemTx reports whether tx is a system transaction of the block with
+// the given header, as the consensus engine decides it. Only PoSA engines
+// (clique after Chaophraya) have system transactions.
+func IsPoSASystemTx(engine consensus.Engine, chain consensus.ChainHeaderReader, tx *types.Transaction, header *types.Header) bool {
+	if !chain.Config().IsChaophraya(header.Number) {
+		return false
+	}
+	posa, ok := engine.(consensus.PoSA)
+	if !ok {
+		return false
+	}
+	isSystem, _ := posa.IsSystemTransaction(tx, header, chain)
+	return isSystem
+}
+
+// ApplySystemTx re-executes a PoSA system transaction the way the consensus
+// engine executes it when it imports the block
+// (consensus/clique/contract.ContractClient.applyTransaction), so re-execution
+// paths such as the tracers reach the same state, gas and logs. ApplyMessage
+// does not fit: a system tx is not a user transaction.
+//
+//   - It carries gas 2^63-1. EIP-7825 (Osaka) caps a user tx at 2^24, and the
+//     engine never applies that cap to system txs, so ApplyMessage refuses them.
+//   - It pays no intrinsic gas and no fee, and its nonce is bumped after the call.
+//   - The fees the block collected at consensus.SystemAddress are moved to the
+//     coinbase first, as Clique.distributeIncoming does before distributeReward.
+//
+// The tracer hooks of the EVM, if any, see OnTxStart / OnTxEnd like for any tx.
+func ApplySystemTx(evm *vm.EVM, statedb *state.StateDB, tx *types.Transaction, from common.Address,
+	blockNumber *big.Int, blockHash common.Hash, blockTime uint64) (receipt *types.Receipt, err error) {
+	if tx.To() == nil {
+		return nil, errors.New("system transaction without recipient")
+	}
+	sdb := evm.StateDB // the hooked state when tracing, so balance and nonce changes are reported
+	coinbase := evm.Context.Coinbase
+	if hooks := evm.Config.Tracer; hooks != nil {
+		if hooks.OnTxStart != nil {
+			hooks.OnTxStart(evm.GetVMContext(), tx, from)
+		}
+		if hooks.OnTxEnd != nil {
+			defer func() { hooks.OnTxEnd(receipt, err) }()
+		}
+	}
+	if bal := sdb.GetBalance(consensus.SystemAddress); bal.Sign() > 0 {
+		bal = new(uint256.Int).Set(bal)
+		sdb.SubBalance(consensus.SystemAddress, bal, tracing.BalanceChangeUnspecified)
+		sdb.AddBalance(coinbase, bal, tracing.BalanceIncreaseRewardTransactionFee)
+	}
+	rules := evm.ChainConfig().Rules(blockNumber, false, blockTime)
+	statedb.Prepare(rules, from, coinbase, tx.To(), vm.ActivePrecompiles(rules), nil)
+	evm.SetTxContext(vm.TxContext{Origin: from, GasPrice: new(uint256.Int)})
+
+	value, overflow := uint256.FromBig(tx.Value())
+	if overflow {
+		return nil, errors.New("system transaction value overflows uint256")
+	}
+	nonce := sdb.GetNonce(from)
+	budget := vm.NewGasBudget(tx.Gas())
+	_, left, err := evm.Call(from, *tx.To(), tx.Data(), budget, value)
+	if err != nil {
+		// The engine rejects a block whose system tx fails, so a canonical
+		// block never gets here.
+		return nil, err
+	}
+	sdb.SetNonce(from, nonce+1, tracing.NonceChangeUnspecified)
+
+	gasUsed := left.Used(budget)
+	receipt = &types.Receipt{
+		Type:              tx.Type(),
+		Status:            types.ReceiptStatusSuccessful,
+		CumulativeGasUsed: gasUsed,
+		TxHash:            tx.Hash(),
+		GasUsed:           gasUsed,
+		Logs:              statedb.GetLogs(tx.Hash(), blockNumber.Uint64(), blockHash, blockTime),
+		BlockHash:         blockHash,
+		BlockNumber:       new(big.Int).Set(blockNumber),
+		TransactionIndex:  uint(statedb.TxIndex()),
+	}
+	receipt.Bloom = types.CreateBloom(receipt)
+	return receipt, nil
 }

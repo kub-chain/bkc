@@ -30,7 +30,10 @@ import (
 	"github.com/ethereum/go-ethereum/consensus/misc/eip1559"
 	"github.com/ethereum/go-ethereum/consensus/misc/eip4844"
 	"github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/core/state"
+	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/crypto/keccak"
 	"github.com/ethereum/go-ethereum/params"
@@ -434,4 +437,81 @@ func GenerateBadBlock(parent *types.Block, engine consensus.Engine, txs types.Tr
 		body.Withdrawals = []*types.Withdrawal{}
 	}
 	return types.NewBlock(header, body, receipts, trie.NewStackTrie(nil))
+}
+
+// TestApplySystemTxAfterOsaka replays a PoSA system tx (coinbase -> system
+// contract, gas price 0, gas 2^63-1) on an Osaka chain. ApplyMessage refuses it
+// under the EIP-7825 cap; ApplySystemTx must run it and end in the same state and
+// gas as the engine's own path (contract.ContractClient.applyMessage: a direct EVM
+// call after the fees were moved from SystemAddress to the coinbase).
+func TestApplySystemTxAfterOsaka(t *testing.T) {
+	config := *params.MergedTestChainConfig
+	coinbase := common.HexToAddress("0x490c7E0d747D0d5466Bf35C5655fF4A54821A336")
+	target := common.HexToAddress("0xd4a1478020092e624db300714e41b3d39fc6313f")
+	// runtime: SSTORE(0, CALLVALUE); LOG0(0, 0); STOP
+	code := []byte{0x34, 0x60, 0x00, 0x55, 0x60, 0x00, 0x60, 0x00, 0xa0, 0x00}
+	fees := uint256.NewInt(861_000_000_000_000)
+
+	newState := func() *state.StateDB {
+		sdb, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+		sdb.SetCode(target, code, tracing.CodeChangeUnspecified)
+		sdb.SetBalance(coinbase, uint256.NewInt(1e18), tracing.BalanceChangeUnspecified)
+		sdb.SetNonce(coinbase, 7, tracing.NonceChangeUnspecified)
+		sdb.AddBalance(consensus.SystemAddress, fees, tracing.BalanceChangeUnspecified)
+		return sdb
+	}
+	blockCtx := vm.BlockContext{CanTransfer: CanTransfer, Transfer: Transfer, GetHash: func(uint64) common.Hash { return common.Hash{} },
+		Coinbase: coinbase, BlockNumber: big.NewInt(100), Time: 1790830000, Difficulty: big.NewInt(0),
+		BaseFee: big.NewInt(30 * params.GWei), GasLimit: 60_000_000, Random: &common.Hash{}}
+	if !config.IsOsaka(blockCtx.BlockNumber, blockCtx.Time) {
+		t.Fatal("test config must have Osaka active")
+	}
+	tx := types.NewTransaction(7, target, fees.ToBig(), math.MaxUint64/2, common.Big0, nil)
+
+	// 1. The bug: ApplyMessage applies the per-tx gas cap to the system tx.
+	msg := &Message{From: coinbase, To: &target, Nonce: 7, Value: fees.ToBig(), GasLimit: tx.Gas(), GasPrice: common.Big0,
+		GasFeeCap: common.Big0, GasTipCap: common.Big0}
+	_, err := ApplyMessage(vm.NewEVM(blockCtx, newState(), &config, vm.Config{NoBaseFee: true}), msg, NewGasPool(tx.Gas()))
+	if !errors.Is(err, ErrGasLimitTooHigh) {
+		t.Fatalf("ApplyMessage on a system tx: want ErrGasLimitTooHigh, got %v", err)
+	}
+
+	// 2. What the engine does on import: drain SystemAddress, Prepare, direct call, nonce+1.
+	want := newState()
+	want.SubBalance(consensus.SystemAddress, fees, tracing.BalanceChangeUnspecified)
+	want.AddBalance(coinbase, fees, tracing.BalanceIncreaseRewardTransactionFee)
+	rules := config.Rules(blockCtx.BlockNumber, false, blockCtx.Time)
+	want.Prepare(rules, coinbase, coinbase, &target, vm.ActivePrecompiles(rules), nil)
+	evm := vm.NewEVM(blockCtx, want, &config, vm.Config{})
+	evm.SetTxContext(vm.TxContext{Origin: coinbase, GasPrice: new(uint256.Int)})
+	budget := vm.NewGasBudget(tx.Gas())
+	_, left, err := evm.Call(coinbase, target, nil, budget, fees)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want.SetNonce(coinbase, 8, tracing.NonceChangeUnspecified)
+	wantGas := left.Used(budget)
+
+	// 3. The fix.
+	got := newState()
+	got.SetTxContext(tx.Hash(), 0)
+	receipt, err := ApplySystemTx(vm.NewEVM(blockCtx, got, &config, vm.Config{}), got, tx, coinbase, blockCtx.BlockNumber, common.Hash{1}, blockCtx.Time)
+	if err != nil {
+		t.Fatalf("ApplySystemTx: %v", err)
+	}
+	if receipt.GasUsed != wantGas {
+		t.Errorf("gasUsed: have %d, want %d (engine path)", receipt.GasUsed, wantGas)
+	}
+	if receipt.Status != types.ReceiptStatusSuccessful || len(receipt.Logs) != 1 {
+		t.Errorf("receipt: status %d, %d logs, want success and 1 log", receipt.Status, len(receipt.Logs))
+	}
+	if h, w := got.IntermediateRoot(true), want.IntermediateRoot(true); h != w {
+		t.Errorf("state root: have %x, want %x (engine path)", h, w)
+	}
+	if b := got.GetBalance(consensus.SystemAddress); !b.IsZero() {
+		t.Errorf("SystemAddress balance not moved to the coinbase: %v", b)
+	}
+	if n := got.GetNonce(coinbase); n != 8 {
+		t.Errorf("coinbase nonce: have %d, want 8", n)
+	}
 }
