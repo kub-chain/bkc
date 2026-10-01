@@ -153,8 +153,10 @@ func calcExcessBlobGas(isOsaka bool, bcfg BlobConfig, parent *types.Header) uint
 	}
 
 	// EIP-7918 (post-Osaka) introduces a different formula for computing excess,
-	// in cases where the price is lower than a 'reserve price'.
-	if isOsaka {
+	// in cases where the price is lower than a 'reserve price'. A chain can disable
+	// blobs with max=0 (BKC, where clique headers carry zero blob fields); there is
+	// then nothing to scale and the formula would divide by zero.
+	if isOsaka && bcfg.Max > 0 {
 		var (
 			baseCost     = big.NewInt(params.BlobBaseCost)
 			reservePrice = baseCost.Mul(baseCost, parent.BaseFee)

@@ -228,3 +228,18 @@ func TestCalcExcessBlobGasEIP7918(t *testing.T) {
 		}
 	}
 }
+
+// TestCalcExcessBlobGasNoBlobs covers a chain that disables blobs with max=0
+// (BKC): the EIP-7918 branch post-Osaka must not divide by the zero max.
+func TestCalcExcessBlobGasNoBlobs(t *testing.T) {
+	var zero uint64
+	header := &types.Header{
+		BaseFee:       big.NewInt(30_000_000_000),
+		ExcessBlobGas: &zero,
+		BlobGasUsed:   &zero,
+	}
+	noBlobs := BlobConfig{Target: 0, Max: 0, UpdateFraction: 5007716}
+	if got := calcExcessBlobGas(true, noBlobs, header); got != 0 {
+		t.Fatalf("excess blob gas with blobs disabled: have %d, want 0", got)
+	}
+}
