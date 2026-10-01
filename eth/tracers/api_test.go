@@ -171,6 +171,8 @@ func (b *testBackend) StateAtBlock(ctx context.Context, block *types.Block, base
 	return statedb, release, nil
 }
 
+func (b *testBackend) IsSystemTx(tx *types.Transaction, header *types.Header) bool { return false }
+
 func (b *testBackend) StateAtTransaction(ctx context.Context, block *types.Block, txIndex int) (*types.Transaction, vm.BlockContext, *state.StateDB, StateReleaseFunc, error) {
 	parent := b.chain.GetBlock(block.ParentHash(), block.NumberU64()-1)
 	if parent == nil {

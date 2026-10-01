@@ -88,6 +88,11 @@ type Backend interface {
 	StateAtBlock(ctx context.Context, block *types.Block, base *state.StateDB, readOnly bool, preferDisk bool) (*state.StateDB, StateReleaseFunc, error)
 	StateAtTransaction(ctx context.Context, block *types.Block, txIndex int) (*types.Transaction, vm.BlockContext, *state.StateDB, StateReleaseFunc, error)
 	GetTd(ctx context.Context, hash common.Hash) *big.Int
+
+	// IsSystemTx reports whether tx is a PoSA (clique) system transaction, so
+	// re-execution can run it with core.ApplySystemTx instead of ApplyMessage,
+	// which refuses its 2^63-1 gas after Osaka (EIP-7825).
+	IsSystemTx(tx *types.Transaction, header *types.Header) bool
 }
 
 // API is the collection of tracing APIs exposed over the private debugging endpoint.
@@ -104,6 +109,16 @@ func NewAPI(backend Backend) *API {
 // the necessary chain context.
 func (api *API) chainContext(ctx context.Context) core.ChainContext {
 	return ethapi.NewChainContext(ctx, api.backend)
+}
+
+// isSystemTx reports whether tx is a PoSA system transaction of the block with
+// the given header. The cheap checks come first: a system tx is sent by the
+// coinbase at zero gas price, so most txs never reach the snapshot lookup.
+func (api *API) isSystemTx(tx *types.Transaction, from common.Address, header *types.Header) bool {
+	if header == nil || tx.GasFeeCapIntCmp(common.Big0) != 0 || from != header.Coinbase {
+		return false
+	}
+	return api.backend.IsSystemTx(tx, header)
 }
 
 // blockByNumber is the wrapper of the chain access function offered by the backend.
@@ -548,7 +563,13 @@ func (api *API) IntermediateRoots(ctx context.Context, hash common.Hash, config 
 		}
 		msg, _ := core.TransactionToMessage(tx, signer, block.BaseFee())
 		statedb.SetTxContext(tx.Hash(), i)
-		if _, err := core.ApplyMessage(evm, msg, nil); err != nil {
+		var err error
+		if api.isSystemTx(tx, msg.From, block.Header()) {
+			_, err = core.ApplySystemTx(evm, statedb, tx, msg.From, block.Number(), block.Hash(), block.Time())
+		} else {
+			_, err = core.ApplyMessage(evm, msg, nil)
+		}
+		if err != nil {
 			log.Warn("Tracing intermediate roots did not complete", "txindex", i, "txhash", tx.Hash(), "err", err)
 			// We intentionally don't return the error here: if we do, then the RPC server will not
 			// return the roots. Most likely, the caller already knows that a certain transaction fails to
@@ -705,7 +726,13 @@ txloop:
 		// Generate the next state snapshot fast without tracing
 		msg, _ := core.TransactionToMessage(tx, signer, block.BaseFee())
 		statedb.SetTxContext(tx.Hash(), i)
-		if _, err := core.ApplyMessage(evm, msg, nil); err != nil {
+		var err error
+		if api.isSystemTx(tx, msg.From, block.Header()) {
+			_, err = core.ApplySystemTx(evm, statedb, tx, msg.From, block.Number(), block.Hash(), block.Time())
+		} else {
+			_, err = core.ApplyMessage(evm, msg, nil)
+		}
+		if err != nil {
 			failed = err
 			break txloop
 		}
@@ -791,7 +818,13 @@ func (api *API) standardTraceBlockToFile(ctx context.Context, block *types.Block
 		msg, _ := core.TransactionToMessage(tx, signer, block.BaseFee())
 		if txHash != (common.Hash{}) && tx.Hash() != txHash {
 			// Process the tx to update state, but don't trace it.
-			_, err := core.ApplyMessage(evm, msg, nil)
+			statedb.SetTxContext(tx.Hash(), i)
+			var err error
+			if api.isSystemTx(tx, msg.From, block.Header()) {
+				_, err = core.ApplySystemTx(evm, statedb, tx, msg.From, block.Number(), block.Hash(), block.Time())
+			} else {
+				_, err = core.ApplyMessage(evm, msg, nil)
+			}
 			if err != nil {
 				return dumps, err
 			}
@@ -823,10 +856,14 @@ func (api *API) standardTraceBlockToFile(ctx context.Context, block *types.Block
 		)
 		// Execute the transaction and flush any traces to disk
 		statedb.SetTxContext(tx.Hash(), i)
-		if tracer.OnTxStart != nil {
-			tracer.OnTxStart(evm.GetVMContext(), tx, msg.From)
+		if api.isSystemTx(tx, msg.From, block.Header()) {
+			_, err = core.ApplySystemTx(evm, statedb, tx, msg.From, block.Number(), block.Hash(), block.Time())
+		} else {
+			if tracer.OnTxStart != nil {
+				tracer.OnTxStart(evm.GetVMContext(), tx, msg.From)
+			}
+			_, err = core.ApplyMessage(evm, msg, nil)
 		}
-		_, err = core.ApplyMessage(evm, msg, nil)
 		if writer != nil {
 			writer.Flush()
 		}
@@ -1045,7 +1082,15 @@ func (api *API) traceTx(ctx context.Context, tx *types.Transaction, message *cor
 	// Call Prepare to clear out the statedb access list
 	statedb.SetTxContext(txctx.TxHash, txctx.TxIndex)
 
-	_, err = core.ApplyTransactionWithEVM(message, core.NewGasPool(message.GasLimit), statedb, vmctx.BlockNumber, txctx.BlockHash, vmctx.Time, tx, evm)
+	var header *types.Header
+	if message.From == vmctx.Coinbase && tx.GasFeeCapIntCmp(common.Big0) == 0 {
+		header, _ = api.backend.HeaderByHash(ctx, txctx.BlockHash)
+	}
+	if api.isSystemTx(tx, message.From, header) {
+		_, err = core.ApplySystemTx(evm, statedb, tx, message.From, vmctx.BlockNumber, txctx.BlockHash, vmctx.Time)
+	} else {
+		_, err = core.ApplyTransactionWithEVM(message, core.NewGasPool(message.GasLimit), statedb, vmctx.BlockNumber, txctx.BlockHash, vmctx.Time, tx, evm)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("tracing failed: %w", err)
 	}
