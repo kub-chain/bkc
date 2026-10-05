@@ -397,7 +397,8 @@ func IsPoSASystemTx(engine consensus.Engine, chain consensus.ChainHeaderReader, 
 //     engine never applies that cap to system txs, so ApplyMessage refuses them.
 //   - It pays no intrinsic gas and no fee, and its nonce is bumped after the call.
 //   - The fees the block collected at consensus.SystemAddress are moved to the
-//     coinbase first, as Clique.distributeIncoming does before distributeReward.
+//     coinbase first when tx carries value, as Clique.distributeIncoming does
+//     right before distributeReward.
 //
 // The tracer hooks of the EVM, if any, see OnTxStart / OnTxEnd like for any tx.
 func ApplySystemTx(evm *vm.EVM, statedb *state.StateDB, tx *types.Transaction, from common.Address,
@@ -415,7 +416,9 @@ func ApplySystemTx(evm *vm.EVM, statedb *state.StateDB, tx *types.Transaction, f
 			defer func() { hooks.OnTxEnd(receipt, err) }()
 		}
 	}
-	if bal := sdb.GetBalance(consensus.SystemAddress); bal.Sign() > 0 {
+	// Only the reward distribution carries value (the drained fees); the
+	// engine drains right before it, not before commitSpan or slash.
+	if bal := sdb.GetBalance(consensus.SystemAddress); tx.Value().Sign() > 0 && bal.Sign() > 0 {
 		bal = new(uint256.Int).Set(bal)
 		sdb.SubBalance(consensus.SystemAddress, bal, tracing.BalanceChangeUnspecified)
 		sdb.AddBalance(coinbase, bal, tracing.BalanceIncreaseRewardTransactionFee)

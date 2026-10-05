@@ -515,3 +515,104 @@ func TestApplySystemTxAfterOsaka(t *testing.T) {
 		t.Errorf("coinbase nonce: have %d, want 8", n)
 	}
 }
+
+// TestApplySystemTxBlockReplay replays a block the way the tracers do: user txs
+// whose fees accumulate at SystemAddress, then the system txs in Finalize order,
+// a zero-value one (commitSpan / slash) before the reward distribution. Each
+// system tx must use the engine's gas, and the fees must reach the coinbase only
+// right before the distribution, so the earlier system tx still sees the
+// coinbase balance without them.
+func TestApplySystemTxBlockReplay(t *testing.T) {
+	config := *params.MergedTestChainConfig
+	config.ChaophrayaBlock = big.NewInt(0)
+	key, _ := crypto.GenerateKey()
+	user := crypto.PubkeyToAddress(key.PublicKey)
+	coinbase := common.HexToAddress("0x490c7E0d747D0d5466Bf35C5655fF4A54821A336")
+	userContract := common.HexToAddress("0x1000000000000000000000000000000000000001")
+	spanContract := common.HexToAddress("0x2000000000000000000000000000000000000002")
+	rewardContract := common.HexToAddress("0x3000000000000000000000000000000000000003")
+	coinbaseBalance := uint256.NewInt(5e17)
+
+	newState := func() *state.StateDB {
+		sdb, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+		// SSTORE(0, 1); STOP
+		sdb.SetCode(userContract, []byte{0x60, 0x01, 0x60, 0x00, 0x55, 0x00}, tracing.CodeChangeUnspecified)
+		// SSTORE(1, BALANCE(COINBASE)); SSTORE(2, 0); STOP
+		sdb.SetCode(spanContract, []byte{0x41, 0x31, 0x60, 0x01, 0x55, 0x60, 0x00, 0x60, 0x02, 0x55, 0x00}, tracing.CodeChangeUnspecified)
+		sdb.SetState(spanContract, common.BigToHash(big.NewInt(2)), common.BigToHash(big.NewInt(1)))
+		// SSTORE(0, CALLVALUE); LOG0(0, 0); STOP
+		sdb.SetCode(rewardContract, []byte{0x34, 0x60, 0x00, 0x55, 0x60, 0x00, 0x60, 0x00, 0xa0, 0x00}, tracing.CodeChangeUnspecified)
+		sdb.SetBalance(user, uint256.NewInt(1e18), tracing.BalanceChangeUnspecified)
+		sdb.SetBalance(coinbase, coinbaseBalance, tracing.BalanceChangeUnspecified)
+		sdb.SetNonce(coinbase, 7, tracing.NonceChangeUnspecified)
+		return sdb
+	}
+	blockCtx := vm.BlockContext{CanTransfer: CanTransfer, Transfer: Transfer, GetHash: func(uint64) common.Hash { return common.Hash{} },
+		Coinbase: coinbase, BlockNumber: big.NewInt(100), Time: 1790830000, Difficulty: big.NewInt(0),
+		BaseFee: big.NewInt(params.GWei), GasLimit: 60_000_000, Random: &common.Hash{}}
+	signer := types.LatestSigner(&config)
+	gasPrice := big.NewInt(30 * params.GWei)
+	tx1, _ := types.SignTx(types.NewTransaction(0, common.Address{0xaa}, big.NewInt(1), params.TxGas, gasPrice, nil), signer, key)
+	tx2, _ := types.SignTx(types.NewTransaction(1, userContract, common.Big0, 100_000, gasPrice, nil), signer, key)
+	runUserTxs := func(sdb *state.StateDB) {
+		for i, tx := range []*types.Transaction{tx1, tx2} {
+			msg, _ := TransactionToMessage(tx, signer, blockCtx.BaseFee)
+			sdb.SetTxContext(tx.Hash(), i)
+			if _, err := ApplyMessage(vm.NewEVM(blockCtx, sdb, &config, vm.Config{}), msg, NewGasPool(blockCtx.GasLimit)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	rules := config.Rules(blockCtx.BlockNumber, false, blockCtx.Time)
+	spanTx := types.NewTransaction(7, spanContract, common.Big0, math.MaxUint64/2, common.Big0, []byte{1, 2, 3, 4})
+
+	// What the engine does on import (Clique.Finalize): commitSpan, then
+	// distributeIncoming drains SystemAddress and distributes.
+	want := newState()
+	runUserTxs(want)
+	engineCall := func(tx *types.Transaction, value *uint256.Int) uint64 {
+		want.Prepare(rules, coinbase, coinbase, tx.To(), vm.ActivePrecompiles(rules), nil)
+		evm := vm.NewEVM(blockCtx, want, &config, vm.Config{})
+		evm.SetTxContext(vm.TxContext{Origin: coinbase, GasPrice: new(uint256.Int)})
+		budget := vm.NewGasBudget(tx.Gas())
+		nonce := want.GetNonce(coinbase)
+		_, left, err := evm.Call(coinbase, *tx.To(), tx.Data(), budget, value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want.SetNonce(coinbase, nonce+1, tracing.NonceChangeUnspecified)
+		return left.Used(budget)
+	}
+	wantGas := []uint64{engineCall(spanTx, new(uint256.Int))}
+	fees := new(uint256.Int).Set(want.GetBalance(consensus.SystemAddress))
+	if fees.IsZero() {
+		t.Fatal("user txs collected no fees at SystemAddress")
+	}
+	want.SubBalance(consensus.SystemAddress, fees, tracing.BalanceChangeUnspecified)
+	want.AddBalance(coinbase, fees, tracing.BalanceIncreaseRewardTransactionFee)
+	rewardTx := types.NewTransaction(8, rewardContract, fees.ToBig(), math.MaxUint64/2, common.Big0, nil)
+	wantGas = append(wantGas, engineCall(rewardTx, fees))
+
+	// The replay.
+	got := newState()
+	runUserTxs(got)
+	for i, tx := range []*types.Transaction{spanTx, rewardTx} {
+		got.SetTxContext(tx.Hash(), 2+i)
+		receipt, err := ApplySystemTx(vm.NewEVM(blockCtx, got, &config, vm.Config{}), got, tx, coinbase, blockCtx.BlockNumber, common.Hash{1}, blockCtx.Time)
+		if err != nil {
+			t.Fatalf("system tx %d: %v", i, err)
+		}
+		if receipt.GasUsed != wantGas[i] {
+			t.Errorf("system tx %d gasUsed: have %d, want %d (engine path)", i, receipt.GasUsed, wantGas[i])
+		}
+	}
+	if seen := got.GetState(spanContract, common.BigToHash(big.NewInt(1))).Big(); seen.Cmp(coinbaseBalance.ToBig()) != 0 {
+		t.Errorf("coinbase balance seen by commitSpan: have %v, want %v (fees drained too early)", seen, coinbaseBalance)
+	}
+	if paid := got.GetState(rewardContract, common.Hash{}).Big(); paid.Cmp(fees.ToBig()) != 0 {
+		t.Errorf("distributed value: have %v, want %v", paid, fees)
+	}
+	if h, w := got.IntermediateRoot(true), want.IntermediateRoot(true); h != w {
+		t.Errorf("state root: have %x, want %x (engine path)", h, w)
+	}
+}
