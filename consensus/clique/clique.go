@@ -523,22 +523,23 @@ func (c *Clique) verifyCascadingFields(chain consensus.ChainHeaderReader, header
 		var prevElasticity uint64
 		if stakeManager != (common.Address{}) && c.contractClient != nil {
 			ctx := context.Background()
-			if elasticity, err := c.contractClient.GetActiveElasticityMultiplier(ctx, parent, stakeManager); err == nil && elasticity != nil && elasticity.Sign() > 0 {
+			// The getters read the state at the given header's parent, so passing
+			// header reads the parameters at the parent block (N-1), and passing
+			// parent reads the ones its own header was built with.
+			if elasticity, err := c.contractClient.GetActiveElasticityMultiplier(ctx, header, stakeManager); err == nil && elasticity != nil && elasticity.Sign() > 0 {
 				eip1559Cfg.ElasticityMultiplier = elasticity.Uint64()
 			}
-			if baseFee, err := c.contractClient.GetActiveBaseFee(ctx, parent, stakeManager); err == nil && baseFee != nil && baseFee.Sign() > 0 {
+			if baseFee, err := c.contractClient.GetActiveBaseFee(ctx, header, stakeManager); err == nil && baseFee != nil && baseFee.Sign() > 0 {
 				eip1559Cfg.BaseFee = baseFee
 			}
-			if denom, err := c.contractClient.GetActiveBaseFeeChangeDenominator(ctx, parent, stakeManager); err == nil && denom != nil && denom.Sign() > 0 {
+			if denom, err := c.contractClient.GetActiveBaseFeeChangeDenominator(ctx, header, stakeManager); err == nil && denom != nil && denom.Sign() > 0 {
 				eip1559Cfg.BaseFeeChangeDenominator = denom.Uint64()
 			}
 			if eip1559Cfg.ElasticityMultiplier == 0 {
 				eip1559Cfg.ElasticityMultiplier = params.ElasticityMultiplier
 			}
-			if grandparent := chain.GetHeader(parent.ParentHash, number-2); grandparent != nil {
-				if elasticity, err := c.contractClient.GetActiveElasticityMultiplier(ctx, grandparent, stakeManager); err == nil && elasticity != nil && elasticity.Sign() > 0 {
-					prevElasticity = elasticity.Uint64()
-				}
+			if elasticity, err := c.contractClient.GetActiveElasticityMultiplier(ctx, parent, stakeManager); err == nil && elasticity != nil && elasticity.Sign() > 0 {
+				prevElasticity = elasticity.Uint64()
 			}
 		}
 		chain.Config().ElasticityMultiplier = eip1559Cfg.ElasticityMultiplier
@@ -1355,14 +1356,19 @@ func (c *Clique) EIP1559Config(chain consensus.ChainHeaderReader, parent *types.
 		}, nil
 	}
 
+	// The getters read the state at the given header's parent. The header being
+	// built does not exist yet, so stand in for it with one that points at
+	// parent: the parameters are then read at the parent block (N-1), exactly as
+	// VerifyHeader reads them for the finished header.
+	next := &types.Header{ParentHash: parent.Hash(), Number: new(big.Int).Add(parent.Number, common.Big1)}
 	ctx := context.Background()
-	if elasticity, err := c.contractClient.GetActiveElasticityMultiplier(ctx, parent, stakeManager); err == nil && elasticity != nil && elasticity.Sign() > 0 {
+	if elasticity, err := c.contractClient.GetActiveElasticityMultiplier(ctx, next, stakeManager); err == nil && elasticity != nil && elasticity.Sign() > 0 {
 		cfg.ElasticityMultiplier = elasticity.Uint64()
 	}
-	if minFee, err := c.contractClient.GetActiveBaseFee(ctx, parent, stakeManager); err == nil && minFee != nil && minFee.Sign() > 0 {
+	if minFee, err := c.contractClient.GetActiveBaseFee(ctx, next, stakeManager); err == nil && minFee != nil && minFee.Sign() > 0 {
 		cfg.BaseFee = minFee
 	}
-	if denom, err := c.contractClient.GetActiveBaseFeeChangeDenominator(ctx, parent, stakeManager); err == nil && denom != nil && denom.Sign() > 0 {
+	if denom, err := c.contractClient.GetActiveBaseFeeChangeDenominator(ctx, next, stakeManager); err == nil && denom != nil && denom.Sign() > 0 {
 		cfg.BaseFeeChangeDenominator = denom.Uint64()
 	}
 
@@ -1372,10 +1378,8 @@ func (c *Clique) EIP1559Config(chain consensus.ChainHeaderReader, parent *types.
 	}
 
 	var prevElasticity uint64
-	if grandparent := chain.GetHeader(parent.ParentHash, number-1); grandparent != nil {
-		if elasticity, err := c.contractClient.GetActiveElasticityMultiplier(ctx, grandparent, stakeManager); err == nil && elasticity != nil && elasticity.Sign() > 0 {
-			prevElasticity = elasticity.Uint64()
-		}
+	if elasticity, err := c.contractClient.GetActiveElasticityMultiplier(ctx, parent, stakeManager); err == nil && elasticity != nil && elasticity.Sign() > 0 {
+		prevElasticity = elasticity.Uint64()
 	}
 
 	return &consensus.EIP1559Params{
