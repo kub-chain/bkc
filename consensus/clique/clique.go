@@ -915,15 +915,8 @@ func (c *Clique) Prepare(chain consensus.ChainHeaderReader, header *types.Header
 	header.Time = parent.Time + period
 
 	if wasSlashed, err := c.isPreviousBlockSlashed(chain, snap, parent, header); err == nil && wasSlashed {
-		// Pre-Zurich the penalty is an absolute 2s, deliberately kept because the
-		// blocks on the live chain carry it. From Zurich it is one block period, so
-		// the chain idles exactly one slot at any period: the absolute 2s would
-		// leave two whole slots idle at a 1s period.
-		if c.config.IsZurich(header.Number) {
-			header.Time += period
-		} else {
-			header.Time += 2
-		}
+		// The penalty is an absolute 2s at every block period.
+		header.Time += 2
 	}
 
 	if header.Time < uint64(time.Now().Unix()) {
