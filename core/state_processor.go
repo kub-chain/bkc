@@ -408,6 +408,13 @@ func ApplySystemTx(evm *vm.EVM, statedb *state.StateDB, tx *types.Transaction, f
 	}
 	sdb := evm.StateDB // the hooked state when tracing, so balance and nonce changes are reported
 	coinbase := evm.Context.Coinbase
+	// The engine only recognises a system tx signed by the block's coinbase, and
+	// the drain below funds exactly that account. Re-check it here so a caller
+	// that misidentifies a tx cannot move the fees to one account and spend
+	// them from another.
+	if from != coinbase {
+		return nil, fmt.Errorf("system transaction sender %x is not the block coinbase %x", from, coinbase)
+	}
 	if hooks := evm.Config.Tracer; hooks != nil {
 		if hooks.OnTxStart != nil {
 			hooks.OnTxStart(evm.GetVMContext(), tx, from)
@@ -441,9 +448,18 @@ func ApplySystemTx(evm *vm.EVM, statedb *state.StateDB, tx *types.Transaction, f
 	}
 	sdb.SetNonce(from, nonce+1, tracing.NonceChangeUnspecified)
 
+	// Settle the state the way contract.applyTransaction does after each system
+	// tx, so an account the call emptied is gone for the next tx in the block.
+	var root []byte
+	if evm.ChainConfig().IsByzantium(blockNumber) {
+		sdb.Finalise(true)
+	} else {
+		root = statedb.IntermediateRoot(evm.ChainConfig().IsEIP158(blockNumber)).Bytes()
+	}
 	gasUsed := left.Used(budget)
 	receipt = &types.Receipt{
 		Type:              tx.Type(),
+		PostState:         root,
 		Status:            types.ReceiptStatusSuccessful,
 		CumulativeGasUsed: gasUsed,
 		TxHash:            tx.Hash(),

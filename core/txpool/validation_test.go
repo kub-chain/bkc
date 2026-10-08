@@ -28,6 +28,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/params"
+	"github.com/holiman/uint256"
 )
 
 func TestValidateTransactionEIP2681(t *testing.T) {
@@ -112,4 +113,50 @@ func createTestTransaction(key *ecdsa.PrivateKey, nonce uint64) *types.Transacti
 	tx := types.NewTx(txdata)
 	signedTx, _ := types.SignTx(tx, types.HomesteadSigner{}, key)
 	return signedTx
+}
+
+// TestValidateTransactionBlobsDisabled checks that a chain running the blob
+// forks with blobs disabled (max blobs 0, as BKC schedules it in genesis)
+// refuses blob transactions at the pool gate, while a chain with a blob market
+// lets them through to the blob-specific checks.
+func TestValidateTransactionBlobsDisabled(t *testing.T) {
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	head := &types.Header{
+		Number:     big.NewInt(1),
+		GasLimit:   30_000_000,
+		Time:       1,
+		Difficulty: common.Big0, // merged, so the Cancun rules apply
+		BaseFee:    big.NewInt(1),
+	}
+	newOpts := func(config *params.ChainConfig) *ValidationOptions {
+		return &ValidationOptions{Config: config, Accept: 0xFF, MaxSize: 32 * 1024, MaxBlobCount: 6, MinTip: big.NewInt(0)}
+	}
+	blobTx := func(config *params.ChainConfig) *types.Transaction {
+		tx, err := types.SignNewTx(key, types.LatestSigner(config), &types.BlobTx{
+			ChainID:    uint256.MustFromBig(config.ChainID),
+			GasTipCap:  uint256.NewInt(1),
+			GasFeeCap:  uint256.NewInt(1),
+			Gas:        21000,
+			To:         common.Address{1},
+			BlobFeeCap: uint256.NewInt(1),
+			BlobHashes: []common.Hash{{1}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tx
+	}
+	noBlobs := &params.BlobConfig{Target: 0, Max: 0, UpdateFraction: 5007716}
+	disabled := *params.MergedTestChainConfig
+	disabled.BlobScheduleConfig = &params.BlobScheduleConfig{Cancun: noBlobs, Prague: noBlobs, Osaka: noBlobs}
+	if err := ValidateTransaction(blobTx(&disabled), head, types.LatestSigner(&disabled), newOpts(&disabled)); !errors.Is(err, core.ErrTxTypeNotSupported) {
+		t.Fatalf("blobs disabled: have %v, want %v", err, core.ErrTxTypeNotSupported)
+	}
+	enabled := params.MergedTestChainConfig
+	if err := ValidateTransaction(blobTx(enabled), head, types.LatestSigner(enabled), newOpts(enabled)); errors.Is(err, core.ErrTxTypeNotSupported) {
+		t.Fatalf("blobs enabled: unexpectedly rejected as unsupported type: %v", err)
+	}
 }

@@ -22,6 +22,7 @@ import (
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus/misc/eip4844"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -82,6 +83,12 @@ func ValidateTransaction(tx *types.Transaction, head *types.Header, signer types
 	}
 	if !rules.IsCancun && tx.Type() == types.BlobTxType {
 		return fmt.Errorf("%w: type %d rejected, pool not yet in Cancun", core.ErrTxTypeNotSupported, tx.Type())
+	}
+	// A chain can schedule the blob forks for their header layout and EVM
+	// changes while running without a blob market (max blobs 0). Nothing could
+	// ever include such a transaction, so refuse it instead of holding it.
+	if tx.Type() == types.BlobTxType && eip4844.MaxBlobsPerBlock(opts.Config, head.Time) == 0 {
+		return fmt.Errorf("%w: type %d rejected, chain has blobs disabled", core.ErrTxTypeNotSupported, tx.Type())
 	}
 	if !rules.IsPrague && tx.Type() == types.SetCodeTxType {
 		return fmt.Errorf("%w: type %d rejected, pool not yet in Prague", core.ErrTxTypeNotSupported, tx.Type())

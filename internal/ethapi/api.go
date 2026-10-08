@@ -33,6 +33,7 @@ import (
 	"github.com/ethereum/go-ethereum/common/math"
 	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/consensus/misc/eip1559"
+	"github.com/ethereum/go-ethereum/consensus/misc/eip4844"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/forkid"
 	"github.com/ethereum/go-ethereum/core/state"
@@ -155,10 +156,13 @@ func (api *EthereumAPI) BlobBaseFee(ctx context.Context) *hexutil.Big {
 	return (*hexutil.Big)(api.b.BlobBaseFee(ctx))
 }
 
-// noBlobs reports whether the chain has no blob fee market. Clique (BKC) headers
-// must carry zero blob fields, so blob transactions can never be included.
+// noBlobs reports whether the chain has no blob fee market: its blob schedule
+// allows no blobs on any scheduled fork (BKC sets max to 0 everywhere, and
+// clique headers carry zero blob fields by rule). Keyed on the schedule rather
+// than the engine, so a later fork that enables blobs turns the market on here
+// without a code change.
 func noBlobs(config *params.ChainConfig) bool {
-	return config.Clique != nil
+	return eip4844.LatestMaxBlobsPerBlock(config) == 0
 }
 
 // Syncing returns false in case the node is currently not syncing with the network. It can be up-to-date or has not
