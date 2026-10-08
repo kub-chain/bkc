@@ -503,6 +503,11 @@ func (b *EthAPIBackend) StateAtTransaction(ctx context.Context, block *types.Blo
 	return b.eth.stateAtTransaction(ctx, block, txIndex)
 }
 
+// IsSystemTx reports whether tx is a PoSA system transaction of the block with the given header.
+func (b *EthAPIBackend) IsSystemTx(tx *types.Transaction, header *types.Header) bool {
+	return core.IsPoSASystemTx(b.eth.Engine(), b.eth.BlockChain(), tx, header)
+}
+
 func (b *EthAPIBackend) RPCTxSyncDefaultTimeout() time.Duration {
 	return b.eth.config.TxSyncDefaultTimeout
 }
