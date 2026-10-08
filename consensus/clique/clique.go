@@ -520,12 +520,10 @@ func (c *Clique) verifyCascadingFields(chain consensus.ChainHeaderReader, header
 		// Verify the header's EIP-1559 attributes using on-chain config via contract call.
 		eip1559Cfg := eip1559.DefaultEIP1559Config()
 		stakeManager := snap.SystemContracts.StakeManager
-		var prevElasticity uint64
 		if stakeManager != (common.Address{}) && c.contractClient != nil {
 			ctx := context.Background()
 			// The getters read the state at the given header's parent, so passing
-			// header reads the parameters at the parent block (N-1), and passing
-			// parent reads the ones its own header was built with.
+			// header reads the parameters at the parent block (N-1).
 			if elasticity, err := c.contractClient.GetActiveElasticityMultiplier(ctx, header, stakeManager); err == nil && elasticity != nil && elasticity.Sign() > 0 {
 				eip1559Cfg.ElasticityMultiplier = elasticity.Uint64()
 			}
@@ -538,12 +536,8 @@ func (c *Clique) verifyCascadingFields(chain consensus.ChainHeaderReader, header
 			if eip1559Cfg.ElasticityMultiplier == 0 {
 				eip1559Cfg.ElasticityMultiplier = params.ElasticityMultiplier
 			}
-			if elasticity, err := c.contractClient.GetActiveElasticityMultiplier(ctx, parent, stakeManager); err == nil && elasticity != nil && elasticity.Sign() > 0 {
-				prevElasticity = elasticity.Uint64()
-			}
 		}
 		chain.Config().ElasticityMultiplier = eip1559Cfg.ElasticityMultiplier
-		chain.Config().PreviousElasticityMultiplier = prevElasticity
 		chain.Config().BaseFee = eip1559Cfg.BaseFee
 		chain.Config().BaseFeeChangeDenominator = eip1559Cfg.BaseFeeChangeDenominator
 		if err := eip1559.VerifyEIP1559Header(chain.Config(), parent, header); err != nil {
@@ -1370,16 +1364,10 @@ func (c *Clique) EIP1559Config(chain consensus.ChainHeaderReader, parent *types.
 		cfg.ElasticityMultiplier = params.ElasticityMultiplier
 	}
 
-	var prevElasticity uint64
-	if elasticity, err := c.contractClient.GetActiveElasticityMultiplier(ctx, parent, stakeManager); err == nil && elasticity != nil && elasticity.Sign() > 0 {
-		prevElasticity = elasticity.Uint64()
-	}
-
 	return &consensus.EIP1559Params{
-		ElasticityMultiplier:         cfg.ElasticityMultiplier,
-		PreviousElasticityMultiplier: prevElasticity,
-		BaseFee:                      cfg.BaseFee,
-		BaseFeeChangeDenominator:     cfg.BaseFeeChangeDenominator,
+		ElasticityMultiplier:     cfg.ElasticityMultiplier,
+		BaseFee:                  cfg.BaseFee,
+		BaseFeeChangeDenominator: cfg.BaseFeeChangeDenominator,
 	}, nil
 }
 

@@ -48,20 +48,16 @@ func TestEIP1559ConfigReadsParentState(t *testing.T) {
 	)
 	engine.recents.Add(parent.Hash(), &Snapshot{Number: 99, Hash: parent.Hash(), SystemContracts: ctypes.SystemContracts{StakeManager: stakeManager}})
 
-	// Values at the state of N-1 (the parent) and of N-2 (the grandparent).
+	// Only the state of N-1 (the parent) may be read.
 	stateOf := func(h *types.Header) string {
-		switch h.ParentHash {
-		case parent.Hash():
+		if h.ParentHash == parent.Hash() {
 			return "N-1"
-		case grandparent.Hash():
-			return "N-2"
 		}
 		t.Fatalf("parameters read at an unexpected block (parent hash %x)", h.ParentHash)
 		return ""
 	}
 	values := map[string][3]int64{ // elasticity, base fee, denominator
 		"N-1": {4, 40 * params.GWei, 16},
-		"N-2": {2, 25 * params.GWei, 8},
 	}
 	client.EXPECT().GetActiveElasticityMultiplier(gomock.Any(), gomock.Any(), stakeManager).AnyTimes().
 		DoAndReturn(func(_ context.Context, h *types.Header, _ common.Address) (*big.Int, error) {
@@ -88,9 +84,5 @@ func TestEIP1559ConfigReadsParentState(t *testing.T) {
 	}
 	if p.BaseFeeChangeDenominator != 16 {
 		t.Errorf("denominator: have %d, want 16 (state of N-1)", p.BaseFeeChangeDenominator)
-	}
-	// The previous elasticity is the one the parent itself was built with.
-	if p.PreviousElasticityMultiplier != 2 {
-		t.Errorf("previous elasticity: have %d, want 2 (state of N-2)", p.PreviousElasticityMultiplier)
 	}
 }

@@ -146,10 +146,9 @@ type PoSA interface {
 
 // EIP1559Params carries the on-chain configurable EIP-1559 parameters.
 type EIP1559Params struct {
-	ElasticityMultiplier         uint64
-	PreviousElasticityMultiplier uint64 // effective value as of parent's own parent; 0 = unknown/unchanged
-	BaseFee                      *big.Int
-	BaseFeeChangeDenominator     uint64
+	ElasticityMultiplier     uint64
+	BaseFee                  *big.Int
+	BaseFeeChangeDenominator uint64
 }
 
 // EIP1559Config is implemented by consensus engines that source their EIP-1559

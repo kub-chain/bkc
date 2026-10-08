@@ -74,12 +74,10 @@ func VerifyEIP1559Header(config *params.ChainConfig, parent, header *types.Heade
 		// Fork activation: gasLimit didn't represent "2x target" yet, so
 		// rescale by the new elasticity outright to keep target continuous.
 		parentGasLimit = parent.GasLimit * eip1559.ElasticityMultiplier
-	} else if config.PreviousElasticityMultiplier != 0 && config.PreviousElasticityMultiplier != eip1559.ElasticityMultiplier {
-		// Elasticity changed via governance after London was already active:
-		// rescale gasLimit by the ratio of new/old so the target stays
-		// continuous across the change, same reasoning as fork activation.
-		parentGasLimit = parent.GasLimit * eip1559.ElasticityMultiplier / config.PreviousElasticityMultiplier
 	}
+	// A governance change of the elasticity does not rescale the gas limit: only
+	// the gas target (gasLimit / elasticity) moves, and the gas limit keeps the
+	// usual per-block bound.
 	if err := misc.VerifyGaslimit(parentGasLimit, header.GasLimit); err != nil {
 		return err
 	}

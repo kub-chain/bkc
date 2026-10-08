@@ -119,6 +119,38 @@ func TestBlockGasLimits(t *testing.T) {
 	}
 }
 
+// TestElasticityChangeKeepsGasLimit checks that an elasticity set by governance
+// after London does not rescale the gas limit: whatever the elasticity, a block
+// keeps the usual per-block bound around its parent's gas limit.
+func TestElasticityChangeKeepsGasLimit(t *testing.T) {
+	initial := new(big.Int).SetUint64(params.InitialBaseFee)
+	parent := &types.Header{GasLimit: 60_000_000, GasUsed: 30_000_000, BaseFee: initial, Number: big.NewInt(10)}
+	for _, elasticity := range []uint64{1, 2, 4} {
+		for _, tc := range []struct {
+			gasLimit uint64
+			ok       bool
+		}{
+			{60_000_000, true},
+			{60_058_592, true},  // Upper limit
+			{60_058_593, false}, // Upper limit +1
+			{59_941_408, true},  // Lower limit
+			{59_941_407, false}, // Lower limit -1
+			{60_000_000 * 2, false},
+			{60_000_000 / 2, false},
+		} {
+			header := &types.Header{GasLimit: tc.gasLimit, Number: big.NewInt(11)}
+			header.BaseFee = CalcBaseFee(configWithElasticity(elasticity), parent)
+			err := VerifyEIP1559Header(configWithElasticity(elasticity), parent, header)
+			if tc.ok && err != nil {
+				t.Errorf("elasticity %d, gas limit %d: expected valid header: %v", elasticity, tc.gasLimit, err)
+			}
+			if !tc.ok && err == nil {
+				t.Errorf("elasticity %d, gas limit %d: expected invalid header", elasticity, tc.gasLimit)
+			}
+		}
+	}
+}
+
 // TestCalcBaseFee assumes all blocks are 1559-blocks
 func TestCalcBaseFee(t *testing.T) {
 	tests := []struct {
