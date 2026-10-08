@@ -517,25 +517,21 @@ func (c *Clique) verifyCascadingFields(chain consensus.ChainHeaderReader, header
 			return err
 		}
 	} else {
-		// Verify the header's EIP-1559 attributes using on-chain config via contract call.
+		// Verify the header's EIP-1559 attributes using the KIP-1559 parameters
+		// the producer put in the extra-data vanity (see Prepare): base fee floor
+		// [0:16], elasticity multiplier [16:24], base fee change denominator [24:32].
+		if len(header.Extra) < extraVanity {
+			return errMissingVanity
+		}
 		eip1559Cfg := eip1559.DefaultEIP1559Config()
-		stakeManager := snap.SystemContracts.StakeManager
-		if stakeManager != (common.Address{}) && c.contractClient != nil {
-			ctx := context.Background()
-			// The getters read the state at the given header's parent, so passing
-			// header reads the parameters at the parent block (N-1).
-			if elasticity, err := c.contractClient.GetActiveElasticityMultiplier(ctx, header, stakeManager); err == nil && elasticity != nil && elasticity.Sign() > 0 {
-				eip1559Cfg.ElasticityMultiplier = elasticity.Uint64()
-			}
-			if baseFee, err := c.contractClient.GetActiveBaseFee(ctx, header, stakeManager); err == nil && baseFee != nil && baseFee.Sign() > 0 {
-				eip1559Cfg.BaseFee = baseFee
-			}
-			if denom, err := c.contractClient.GetActiveBaseFeeChangeDenominator(ctx, header, stakeManager); err == nil && denom != nil && denom.Sign() > 0 {
-				eip1559Cfg.BaseFeeChangeDenominator = denom.Uint64()
-			}
-			if eip1559Cfg.ElasticityMultiplier == 0 {
-				eip1559Cfg.ElasticityMultiplier = params.ElasticityMultiplier
-			}
+		if baseFee := new(big.Int).SetBytes(header.Extra[0:16]); baseFee.Sign() > 0 {
+			eip1559Cfg.BaseFee = baseFee
+		}
+		if elasticity := binary.BigEndian.Uint64(header.Extra[16:24]); elasticity > 0 {
+			eip1559Cfg.ElasticityMultiplier = elasticity
+		}
+		if denom := binary.BigEndian.Uint64(header.Extra[24:32]); denom > 0 {
+			eip1559Cfg.BaseFeeChangeDenominator = denom
 		}
 		chain.Config().ElasticityMultiplier = eip1559Cfg.ElasticityMultiplier
 		chain.Config().BaseFee = eip1559Cfg.BaseFee
@@ -844,6 +840,26 @@ func (c *Clique) Prepare(chain consensus.ChainHeaderReader, header *types.Header
 		header.Extra = append(header.Extra, bytes.Repeat([]byte{0x00}, extraVanity-len(header.Extra))...)
 	}
 	header.Extra = header.Extra[:extraVanity]
+
+	// From London on, the vanity carries the KIP-1559 parameters the block is
+	// priced with, which verifyCascadingFields checks the base fee against.
+	if chain.Config().IsLondon(header.Number) {
+		parent := chain.GetHeader(header.ParentHash, number-1)
+		if parent == nil {
+			return consensus.ErrUnknownAncestor
+		}
+		p, err := c.EIP1559Config(chain, parent)
+		if err != nil {
+			return err
+		}
+		if p.BaseFee.BitLen() > 128 {
+			return fmt.Errorf("kip1559: base fee floor %v does not fit the vanity", p.BaseFee)
+		}
+		clear(header.Extra)
+		p.BaseFee.FillBytes(header.Extra[0:16])
+		binary.BigEndian.PutUint64(header.Extra[16:24], p.ElasticityMultiplier)
+		binary.BigEndian.PutUint64(header.Extra[24:32], p.BaseFeeChangeDenominator)
+	}
 
 	// On epoch boundaries (pre-Chaophraya), embed the signer list.
 	if isOnEpochStart(c.config, header.Number) && !chain.Config().IsChaophraya(header.Number) {
@@ -1345,8 +1361,8 @@ func (c *Clique) EIP1559Config(chain consensus.ChainHeaderReader, parent *types.
 
 	// The getters read the state at the given header's parent. The header being
 	// built does not exist yet, so stand in for it with one that points at
-	// parent: the parameters are then read at the parent block (N-1), exactly as
-	// VerifyHeader reads them for the finished header.
+	// parent: the parameters are then read at the parent block (N-1). Prepare
+	// writes them into the vanity of the block.
 	next := &types.Header{ParentHash: parent.Hash(), Number: new(big.Int).Add(parent.Number, common.Big1)}
 	ctx := context.Background()
 	if elasticity, err := c.contractClient.GetActiveElasticityMultiplier(ctx, next, stakeManager); err == nil && elasticity != nil && elasticity.Sign() > 0 {
