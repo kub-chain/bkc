@@ -183,3 +183,42 @@ func TestCalcBaseFee(t *testing.T) {
 		}
 	}
 }
+
+// TestFloorChangeTakesEffectAtOnce checks that the block carrying a new base fee
+// floor starts from that floor, whichever way it moved, and that the following
+// blocks move from it at 1/denominator again.
+func TestFloorChangeTakesEffectAtOnce(t *testing.T) {
+	gwei := func(n int64) *big.Int { return new(big.Int).Mul(big.NewInt(n), big.NewInt(params.GWei)) }
+	vanity := func(floor *big.Int) []byte {
+		extra := make([]byte, 32+65)
+		floor.FillBytes(extra[:16])
+		return extra
+	}
+	tests := []struct {
+		parentFloor, floor, parentBaseFee *big.Int
+		parentGasUsed                     uint64
+		want                              *big.Int
+	}{
+		{gwei(90), gwei(30), gwei(90), 0, gwei(30)},                            // floor lowered: drop to it at once
+		{gwei(30), gwei(90), gwei(35), 0, gwei(90)},                            // floor raised
+		{gwei(30), gwei(40), gwei(80), 20_000_000, gwei(40)},                   // floor raised below a loaded base fee
+		{gwei(30), gwei(30), gwei(90), 0, big.NewInt(89_100_000_000)},          // unchanged floor: -1% (D=100)
+		{gwei(30), gwei(30), gwei(90), 20_000_000, big.NewInt(90_900_000_000)}, // unchanged floor: +1%
+	}
+	for i, tc := range tests {
+		cfg := configWithElasticity(2)
+		cfg.Clique = &params.CliqueConfig{Period: 3, Epoch: 30000}
+		cfg.BaseFee = tc.floor
+		cfg.BaseFeeChangeDenominator = 100
+		parent := &types.Header{
+			Number:   common.Big32,
+			GasLimit: 20_000_000,
+			GasUsed:  tc.parentGasUsed,
+			BaseFee:  tc.parentBaseFee,
+			Extra:    vanity(tc.parentFloor),
+		}
+		if have := CalcBaseFee(cfg, parent); have.Cmp(tc.want) != 0 {
+			t.Errorf("test %d: have %v want %v", i, have, tc.want)
+		}
+	}
+}

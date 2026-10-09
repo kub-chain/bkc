@@ -115,6 +115,15 @@ func CalcBaseFee(config *params.ChainConfig, parent *types.Header) *big.Int {
 	if !config.IsLondon(parent.Number) {
 		return new(big.Int).Set(eip1559.BaseFee)
 	}
+	// KIP-1559: when governance changes the base fee floor, the block that first
+	// carries the new floor starts from it directly instead of moving towards it
+	// at 1/denominator per block. The parent's floor is in its extra-data vanity
+	// [0:16] (see clique Prepare).
+	if config.Clique != nil && len(parent.Extra) >= 16 {
+		if parentFloor := new(big.Int).SetBytes(parent.Extra[:16]); parentFloor.Sign() > 0 && parentFloor.Cmp(eip1559.BaseFee) != 0 {
+			return new(big.Int).Set(eip1559.BaseFee)
+		}
+	}
 
 	var (
 		parentGasTarget          = parent.GasLimit / eip1559.ElasticityMultiplier
