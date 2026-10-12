@@ -222,3 +222,29 @@ func TestFloorChangeTakesEffectAtOnce(t *testing.T) {
 		}
 	}
 }
+
+// TestMinTip checks that on BKC (clique) the configured minimum gas price counts
+// the base fee towards it after London, while elsewhere it stays the minimum tip.
+func TestMinTip(t *testing.T) {
+	gwei := func(n int64) *big.Int { return big.NewInt(n * params.GWei) }
+	clique := config()
+	clique.Clique = &params.CliqueConfig{Period: 3, Epoch: 30000}
+	tests := []struct {
+		config            *params.ChainConfig
+		minPrice, baseFee *big.Int
+		want              *big.Int
+	}{
+		{clique, gwei(25), gwei(30), gwei(0)},    // floor above the price: no tip needed
+		{clique, gwei(25), gwei(25), gwei(0)},    // equal
+		{clique, gwei(25), gwei(10), gwei(15)},   // floor below the price: the rest as tip
+		{clique, gwei(25), nil, gwei(25)},        // before London: the price itself
+		{config(), gwei(25), gwei(30), gwei(25)}, // not clique: upstream, a minimum tip
+		{clique, nil, gwei(30), nil},             // unset price stays unset
+	}
+	for i, tc := range tests {
+		have := MinTip(tc.config, tc.minPrice, tc.baseFee)
+		if (have == nil) != (tc.want == nil) || (have != nil && have.Cmp(tc.want) != 0) {
+			t.Errorf("test %d: have %v want %v", i, have, tc.want)
+		}
+	}
+}

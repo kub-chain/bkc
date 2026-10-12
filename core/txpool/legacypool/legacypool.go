@@ -430,13 +430,19 @@ func (pool *LegacyPool) SetGasTip(tip *big.Int) {
 	// If the min miner fee increased, remove transactions below the new threshold
 	if newTip.Cmp(old) > 0 {
 		// pool.priced is sorted by GasFeeCap, so we have to iterate through pool.all instead
-		drop := pool.all.TxsBelowTip(tip)
+		drop := pool.all.TxsBelowTip(pool.minTip(pool.currentHead.Load()))
 		for _, tx := range drop {
 			pool.removeTx(tx.Hash(), false, true)
 		}
 		pool.priced.Removed(len(drop))
 	}
 	log.Info("Legacy pool tip threshold updated", "tip", newTip)
+}
+
+// minTip returns the minimum gas tip a new transaction must offer at head: the
+// configured threshold, less the base fee on BKC (see eip1559.MinTip).
+func (pool *LegacyPool) minTip(head *types.Header) *big.Int {
+	return eip1559.MinTip(pool.chainconfig, pool.gasTip.Load().ToBig(), head.BaseFee)
 }
 
 // Nonce returns the next nonce of an account, with all transactions executable
@@ -566,7 +572,7 @@ func (pool *LegacyPool) ValidateTxBasics(tx *types.Transaction) error {
 			1<<types.DynamicFeeTxType |
 			1<<types.SetCodeTxType,
 		MaxSize: txMaxSize,
-		MinTip:  pool.gasTip.Load().ToBig(),
+		MinTip:  pool.minTip(pool.currentHead.Load()),
 	}
 	return txpool.ValidateTransaction(tx, pool.currentHead.Load(), pool.signer, opts)
 }

@@ -27,6 +27,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus/beacon"
 	"github.com/ethereum/go-ethereum/consensus/ethash"
+	"github.com/ethereum/go-ethereum/consensus/misc/eip1559"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -259,6 +260,55 @@ func TestSuggestTipCap(t *testing.T) {
 		}
 		if got.Cmp(c.expect) != 0 {
 			t.Fatalf("Gas price mismatch, want %d, got %d", c.expect, got)
+		}
+	}
+}
+
+// newEmptyTestBackend is newTestBackend with London at genesis and no
+// transactions, so the oracle has nothing to sample. clique marks the chain as
+// BKC once built; the blocks themselves come from the ethash faker.
+func newEmptyTestBackend(t *testing.T, clique bool) *testBackend {
+	config := *params.TestChainConfig
+	config.LondonBlock = common.Big0
+	config.ArrowGlacierBlock = common.Big0
+	config.GrayGlacierBlock = common.Big0
+	gspec := &core.Genesis{Config: &config}
+	engine := beacon.New(ethash.NewFaker())
+	db, blocks, _ := core.GenerateChainWithGenesis(gspec, engine, testHead+1, nil)
+	chain, err := core.NewBlockChain(db, gspec, engine, &core.BlockChainConfig{NoPrefetch: true})
+	if err != nil {
+		t.Fatalf("Failed to create local chain, %v", err)
+	}
+	if i, err := chain.InsertChain(blocks); err != nil {
+		t.Fatalf("error inserting block %d: %v", i, err)
+	}
+	if clique {
+		// Only the oracle reads it: the chain maker refuses clique without signers.
+		chain.Config().Clique = &params.CliqueConfig{Period: 3, Epoch: 30000}
+	}
+	return &testBackend{chain: chain}
+}
+
+// TestSuggestTipCapEmptyBlocksBKC checks the suggestion when recent blocks carry
+// no transactions to sample. Upstream repeats the start price (--miner.gasprice)
+// as the tip. On BKC that price is a minimum total gas price (eip1559.MinTip), so
+// a pre-London 25 gwei setting must not be suggested on top of the base fee.
+func TestSuggestTipCapEmptyBlocksBKC(t *testing.T) {
+	start := big.NewInt(25 * params.GWei)
+	for _, clique := range []bool{false, true} {
+		backend := newEmptyTestBackend(t, clique)
+		head := backend.chain.CurrentHeader()
+		want := new(big.Int).Set(start)
+		if clique {
+			want = eip1559.MinTip(backend.ChainConfig(), start, head.BaseFee)
+		}
+		got, err := NewOracle(backend, Config{Blocks: 3, Percentile: 60}, start).SuggestTipCap(context.Background())
+		backend.teardown()
+		if err != nil {
+			t.Fatalf("clique=%v: %v", clique, err)
+		}
+		if got.Cmp(want) != 0 {
+			t.Errorf("clique=%v: have %v want %v (head base fee %v)", clique, got, want, head.BaseFee)
 		}
 	}
 }

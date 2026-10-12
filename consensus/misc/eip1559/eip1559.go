@@ -163,3 +163,25 @@ func CalcBaseFee(config *params.ChainConfig, parent *types.Header) *big.Int {
 		return newBaseFee
 	}
 }
+
+// MinTip returns the minimum gas tip a node asks for, given minPrice, the minimum
+// gas price it is configured with (--miner.gasprice, --txpool.pricelimit), and the
+// base fee of the block the tip is for (nil before London).
+//
+// Upstream treats minPrice as a minimum tip once London is active. On BKC
+// (clique) it keeps its pre-London meaning, a minimum total gas price: the base
+// fee counts towards it and only the rest is asked as tip. Otherwise a node
+// configured with the pre-London 25 gwei minimum asks for 25 gwei on top of the
+// KIP-1559 base fee, and mines no transaction paying less than baseFee + 25 gwei.
+func MinTip(config *params.ChainConfig, minPrice, baseFee *big.Int) *big.Int {
+	if minPrice == nil {
+		return nil
+	}
+	if config.Clique == nil || baseFee == nil {
+		return new(big.Int).Set(minPrice)
+	}
+	if tip := new(big.Int).Sub(minPrice, baseFee); tip.Sign() > 0 {
+		return tip
+	}
+	return new(big.Int)
+}

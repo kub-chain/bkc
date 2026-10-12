@@ -1344,7 +1344,7 @@ func (miner *Miner) fillTransactions(ctx context.Context, interrupt *atomic.Int3
 
 	// Retrieve the pending transactions pre-filtered by the 1559/4844 dynamic fees
 	filter := txpool.PendingFilter{
-		MinTip: uint256.MustFromBig(tip),
+		MinTip: uint256.MustFromBig(eip1559.MinTip(miner.chainConfig, tip, env.header.BaseFee)),
 	}
 	if env.header.BaseFee != nil {
 		filter.BaseFee = uint256.MustFromBig(env.header.BaseFee)
