@@ -157,3 +157,11 @@ type EIP1559Params struct {
 type EIP1559Config interface {
 	EIP1559Config(chain ChainHeaderReader, parent *types.Header) (*EIP1559Params, error)
 }
+
+// BaseFeeFloorReader is implemented by engines whose base fee floor is set by
+// on-chain governance. NextBaseFeeFloor returns the floor the child of parent is
+// priced with; ok is false when it cannot be read (no state at parent, no
+// governance contract), and the caller has to fall back on what it knows.
+type BaseFeeFloorReader interface {
+	NextBaseFeeFloor(chain ChainHeaderReader, parent *types.Header) (floor *big.Int, ok bool)
+}

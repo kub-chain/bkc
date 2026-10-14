@@ -59,10 +59,11 @@ import (
 )
 
 const (
-	checkpointInterval = 1024                   // Number of blocks after which to save the vote snapshot to the database
-	inmemorySnapshots  = 128                    // Number of recent vote snapshots to keep in memory
-	inmemorySignatures = 4096                   // Number of recent block signatures to keep in memory
-	wiggleTime         = 500 * time.Millisecond // Random delay for out-of-turn signers
+	checkpointInterval    = 1024                   // Number of blocks after which to save the vote snapshot to the database
+	inmemorySnapshots     = 128                    // Number of recent vote snapshots to keep in memory
+	inmemorySignatures    = 4096                   // Number of recent block signatures to keep in memory
+	inmemoryKIP1559Params = 128                    // Number of recent blocks to keep the KIP-1559 parameters of their child for
+	wiggleTime            = 500 * time.Millisecond // Random delay for out-of-turn signers
 
 	validatorBytesLength = 40 // Validator has 20 bytes for an address and 20 for a power
 	contractBytesLength  = 60 // Bytes length of 3 PoSA contracts (20 each)
@@ -208,6 +209,10 @@ type Clique struct {
 	recents    *lru.Cache[common.Hash, *Snapshot] // Snapshots for recent block to speed up reorgs
 	signatures *sigLRU                            // Signatures of recent blocks to speed up mining
 
+	// KIP-1559 parameters of the child of a block, by the block's hash. Only
+	// complete reads are kept: a read that failed is retried next time.
+	kip1559 *lru.Cache[common.Hash, consensus.EIP1559Params]
+
 	proposals map[common.Address]bool // Current list of proposals we are pushing
 
 	signer         types.Signer      // Transaction signer for system-tx sender recovery
@@ -242,6 +247,7 @@ func New(config *params.ChainConfig, db ethdb.Database, ethAPI EthAPI, contractC
 		db:             db,
 		recents:        recents,
 		signatures:     signatures,
+		kip1559:        lru.NewCache[common.Hash, consensus.EIP1559Params](inmemoryKIP1559Params),
 		proposals:      make(map[common.Address]bool),
 		signer:         types.NewEIP155Signer(newConf.ChainID),
 		ethAPI:         ethAPI,
@@ -1343,11 +1349,37 @@ func (c *Clique) initialSuperNode(validatorId uint64, superNodeAddress common.Ad
 // contract via eth_call. It satisfies the consensus.EIP1559Config interface,
 // letting the miner fetch fresh values before building a new header instead of
 // relying on chain.Config() mutations from the (one-block-lagged) verify path.
+// A parameter that cannot be read takes its default.
 func (c *Clique) EIP1559Config(chain consensus.ChainHeaderReader, parent *types.Header) (*consensus.EIP1559Params, error) {
+	p, _, err := c.kip1559Params(chain, parent)
+	return p, err
+}
+
+// NextBaseFeeFloor returns the base fee floor the child of parent is priced
+// with, as StakeManager's schedule has it at parent's state. It implements
+// consensus.BaseFeeFloorReader; ok is false when the parameters could not be
+// read from the contract, rather than reporting the default.
+func (c *Clique) NextBaseFeeFloor(chain consensus.ChainHeaderReader, parent *types.Header) (*big.Int, bool) {
+	p, complete, err := c.kip1559Params(chain, parent)
+	if err != nil || !complete {
+		return nil, false
+	}
+	return p.BaseFee, true
+}
+
+// kip1559Params returns the KIP-1559 parameters of the child of parent, and
+// whether all of them were read from StakeManager. The values at a block's
+// state never change, so complete reads are cached by parent's hash and shared
+// by block building and the transaction pool.
+func (c *Clique) kip1559Params(chain consensus.ChainHeaderReader, parent *types.Header) (*consensus.EIP1559Params, bool, error) {
+	if p, ok := c.kip1559.Get(parent.Hash()); ok {
+		p.BaseFee = new(big.Int).Set(p.BaseFee)
+		return &p, true, nil
+	}
 	number := parent.Number.Uint64()
 	snap, err := c.snapshot(chain, number, parent.Hash(), nil)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	cfg := eip1559.DefaultEIP1559Config()
 	stakeManager := snap.SystemContracts.StakeManager
@@ -1356,7 +1388,7 @@ func (c *Clique) EIP1559Config(chain consensus.ChainHeaderReader, parent *types.
 			ElasticityMultiplier:     cfg.ElasticityMultiplier,
 			BaseFee:                  cfg.BaseFee,
 			BaseFeeChangeDenominator: cfg.BaseFeeChangeDenominator,
-		}, nil
+		}, false, nil
 	}
 
 	// The getters read the state at the given header's parent. The header being
@@ -1365,14 +1397,21 @@ func (c *Clique) EIP1559Config(chain consensus.ChainHeaderReader, parent *types.
 	// writes them into the vanity of the block.
 	next := &types.Header{ParentHash: parent.Hash(), Number: new(big.Int).Add(parent.Number, common.Big1)}
 	ctx := context.Background()
+	complete := true
 	if elasticity, err := c.contractClient.GetActiveElasticityMultiplier(ctx, next, stakeManager); err == nil && elasticity != nil && elasticity.Sign() > 0 {
 		cfg.ElasticityMultiplier = elasticity.Uint64()
+	} else {
+		complete = false
 	}
 	if minFee, err := c.contractClient.GetActiveBaseFee(ctx, next, stakeManager); err == nil && minFee != nil && minFee.Sign() > 0 {
 		cfg.BaseFee = minFee
+	} else {
+		complete = false
 	}
 	if denom, err := c.contractClient.GetActiveBaseFeeChangeDenominator(ctx, next, stakeManager); err == nil && denom != nil && denom.Sign() > 0 {
 		cfg.BaseFeeChangeDenominator = denom.Uint64()
+	} else {
+		complete = false
 	}
 
 	// Safety: elasticity must be at least 1 to avoid division by zero.
@@ -1380,11 +1419,19 @@ func (c *Clique) EIP1559Config(chain consensus.ChainHeaderReader, parent *types.
 		cfg.ElasticityMultiplier = params.ElasticityMultiplier
 	}
 
-	return &consensus.EIP1559Params{
+	p := consensus.EIP1559Params{
 		ElasticityMultiplier:     cfg.ElasticityMultiplier,
 		BaseFee:                  cfg.BaseFee,
 		BaseFeeChangeDenominator: cfg.BaseFeeChangeDenominator,
-	}, nil
+	}
+	if complete {
+		c.kip1559.Add(parent.Hash(), consensus.EIP1559Params{
+			ElasticityMultiplier:     p.ElasticityMultiplier,
+			BaseFee:                  new(big.Int).Set(p.BaseFee),
+			BaseFeeChangeDenominator: p.BaseFeeChangeDenominator,
+		})
+	}
+	return &p, complete, nil
 }
 
 // SetEthAPI injects the EthAPI so the engine can fetch block headers for validator selection.
