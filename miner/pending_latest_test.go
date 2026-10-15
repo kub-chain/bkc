@@ -26,32 +26,46 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 )
 
-// TestPendingIsLatestOnClique checks that on clique "pending" is answered with
-// the latest block and its state, whether or not the node is a sealer.
-func TestPendingIsLatestOnClique(t *testing.T) {
-	for _, sealer := range []bool{false, true} {
-		miner := createMiner(t)
-		if sealer {
-			key, _ := crypto.GenerateKey()
-			miner.engine.(*clique.Clique).Authorize(crypto.PubkeyToAddress(key.PublicKey),
-				func(accounts.Account, string, []byte) ([]byte, error) { return nil, nil },
-				func(_ accounts.Account, tx *types.Transaction, _ *big.Int) (*types.Transaction, error) {
-					return tx, nil
-				})
-		}
-		block, receipts, statedb := miner.Pending()
-		if block == nil || statedb == nil {
-			t.Fatalf("sealer=%v: pending block or state not available", sealer)
-		}
-		head := miner.chain.CurrentBlock()
-		if block.Hash() != head.Hash() {
-			t.Errorf("sealer=%v: pending block %d (%x), want head %d (%x)", sealer, block.NumberU64(), block.Hash(), head.Number, head.Hash())
-		}
-		if len(receipts) != len(block.Transactions()) {
-			t.Errorf("sealer=%v: receipts %d, want %d", sealer, len(receipts), len(block.Transactions()))
-		}
-		if root := statedb.IntermediateRoot(true); root != head.Root {
-			t.Errorf("sealer=%v: pending state root %x, want head root %x", sealer, root, head.Root)
-		}
+// TestPendingLatestWithoutSigner checks that a node that cannot sign the clique
+// system transactions answers "pending" with the latest block and its state.
+func TestPendingLatestWithoutSigner(t *testing.T) {
+	miner := createMiner(t)
+	if miner.engine.(*clique.Clique).CanSignSystemTx() {
+		t.Fatal("unauthorized clique engine can sign system transactions")
+	}
+	block, receipts, statedb := miner.Pending()
+	if block == nil || statedb == nil {
+		t.Fatal("pending block or state not available")
+	}
+	head := miner.chain.CurrentBlock()
+	if block.Hash() != head.Hash() {
+		t.Errorf("pending block %d (%x), want head %d (%x)", block.NumberU64(), block.Hash(), head.Number, head.Hash())
+	}
+	if len(receipts) != len(block.Transactions()) {
+		t.Errorf("receipts %d, want %d", len(receipts), len(block.Transactions()))
+	}
+	if root := statedb.IntermediateRoot(true); root != head.Root {
+		t.Errorf("pending state root %x, want head root %x", root, head.Root)
+	}
+}
+
+// TestPendingBuildsWithSigner checks that a validator still builds the next block.
+func TestPendingBuildsWithSigner(t *testing.T) {
+	miner := createMiner(t)
+	key, _ := crypto.GenerateKey()
+	miner.engine.(*clique.Clique).Authorize(crypto.PubkeyToAddress(key.PublicKey),
+		func(accounts.Account, string, []byte) ([]byte, error) { return nil, nil },
+		func(_ accounts.Account, tx *types.Transaction, _ *big.Int) (*types.Transaction, error) {
+			return tx, nil
+		})
+	if !miner.engine.(*clique.Clique).CanSignSystemTx() {
+		t.Fatal("authorized clique engine cannot sign system transactions")
+	}
+	block, _, statedb := miner.Pending()
+	if block == nil || statedb == nil {
+		t.Fatal("pending block or state not available")
+	}
+	if want := miner.chain.CurrentBlock().Number.Uint64() + 1; block.NumberU64() != want {
+		t.Errorf("pending block %d, want %d", block.NumberU64(), want)
 	}
 }
