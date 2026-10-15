@@ -179,12 +179,13 @@ func (miner *Miner) update() {
 // and statedb. The returned values can be nil in case the pending block is
 // not initialized.
 //
-// BKC: building the next block needs the clique system transactions
-// (distributeReward, slash, commitSpan), which only a validator can sign, so a
-// node that is not a validator (e.g. an RPC node) cannot build it whenever it
-// carries fees. Such a node answers "pending" with the latest block instead.
+// BKC: on clique, "pending" is answered with the latest block. Building the
+// next block needs the clique system transactions (distributeReward, slash,
+// commitSpan), which only a sealer can sign, so a node that is not a sealer
+// cannot build it whenever it carries fees. Sealers answer the same way so
+// every node returns the same block.
 func (miner *Miner) Pending() (*types.Block, types.Receipts, *state.StateDB) {
-	if c, ok := miner.engine.(*clique.Clique); ok && !c.CanSignSystemTx() {
+	if _, ok := miner.engine.(*clique.Clique); ok {
 		return miner.latest()
 	}
 	pending := miner.getPending()

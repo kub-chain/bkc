@@ -1229,16 +1229,6 @@ func (c *Clique) Authorize(signer common.Address, signFn SignerFn, signTxFn ctyp
 	}
 }
 
-// CanSignSystemTx reports whether the node has been authorized to sign the
-// clique system transactions (distributeReward, slash, commitSpan) that
-// FinalizeAndAssemble adds to a block. Without it, building a block that needs
-// one fails.
-func (c *Clique) CanSignSystemTx() bool {
-	c.lock.RLock()
-	defer c.lock.RUnlock()
-	return c.val != (common.Address{}) && c.signTxFn != nil
-}
-
 func (c *Clique) applyLausanneHardfork(header *types.Header, state *state.StateDB, stakeManager common.Address, slashManager common.Address) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
