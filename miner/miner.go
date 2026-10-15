@@ -27,6 +27,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/consensus"
+	"github.com/ethereum/go-ethereum/consensus/clique"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/txpool"
@@ -177,12 +178,36 @@ func (miner *Miner) update() {
 // Pending returns the currently pending block and associated receipts, logs
 // and statedb. The returned values can be nil in case the pending block is
 // not initialized.
+//
+// BKC: on clique, "pending" is answered with the latest block. Building the
+// next block needs the clique system transactions (distributeReward, slash,
+// commitSpan), which only a sealer can sign, so a node that is not a sealer
+// cannot build it whenever it carries fees. Sealers answer the same way so
+// every node returns the same block.
 func (miner *Miner) Pending() (*types.Block, types.Receipts, *state.StateDB) {
+	if _, ok := miner.engine.(*clique.Clique); ok {
+		return miner.latest()
+	}
 	pending := miner.getPending()
 	if pending == nil {
 		return nil, nil, nil
 	}
 	return pending.block, pending.receipts, pending.stateDB.Copy()
+}
+
+// latest returns the head block, its receipts and a copy of its state, or nils
+// if the head state is not available.
+func (miner *Miner) latest() (*types.Block, types.Receipts, *state.StateDB) {
+	header := miner.chain.CurrentBlock()
+	block := miner.chain.GetBlock(header.Hash(), header.Number.Uint64())
+	if block == nil {
+		return nil, nil, nil
+	}
+	statedb, err := miner.chain.StateAt(header)
+	if err != nil {
+		return nil, nil, nil
+	}
+	return block, miner.chain.GetReceiptsByHash(header.Hash()), statedb
 }
 
 // PendingBlock returns the currently pending block. The returned block can be
