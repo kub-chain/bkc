@@ -574,10 +574,10 @@ var (
 		Value:    ethconfig.Defaults.Miner.Recommit,
 		Category: flags.MinerCategory,
 	}
-	// BBT: deadline-interrupt — opt-in slot-deadline-bounded block production.
+	// BBT: deadline-interrupt — slot-deadline-bounded block production, on by default.
 	MinerDelayLeftOverFlag = &cli.DurationFlag{
 		Name:     "miner.delayleftover",
-		Usage:    "Extra time reserved at the end of the block time slot for Finalize+Seal+broadcast (excludes disk write); transaction packing stops at header.Time-delayleftover. Experimental, opt-in — feature is off unless this flag is set. Recommended starter: 200ms for 1s clique blocks.",
+		Usage:    "Extra time reserved at the end of the block time slot for Finalize+Seal+broadcast (excludes disk write); transaction packing stops at header.Time-delayleftover (0 = off)",
 		Value:    miner.DefaultDelayLeftOver,
 		Category: flags.MinerCategory,
 	}
@@ -1802,19 +1802,21 @@ func setMiner(ctx *cli.Context, cfg *miner.Config) {
 		cfg.MaxBlobsPerBlock = ctx.Int(MinerMaxBlobsFlag.Name)
 	}
 	if ctx.IsSet(MinerDelayLeftOverFlag.Name) {
-		// BBT: deadline-interrupt — reject non-positive values at the input
-		// boundary rather than silently mapping them to "off". A zero or
-		// negative deadline margin is incoherent: a zero margin means the timer
-		// fires at exactly header.Time (too late to be useful) and negative
-		// values are meaningless. The operator should either pass a positive
-		// duration to enable the feature, or omit the flag to keep it disabled.
-		// A non-nil DelayLeftOver is therefore guaranteed positive everywhere.
 		d := ctx.Duration(MinerDelayLeftOverFlag.Name)
-		if d <= 0 {
-			Fatalf("--%s must be a positive duration (got %v); omit the flag to disable the deadline-interrupt feature",
-				MinerDelayLeftOverFlag.Name, d)
-		}
 		cfg.DelayLeftOver = &d
+	}
+	// BBT: deadline-interrupt — the feature is on by default. A zero margin
+	// (from the flag or the TOML config) turns it off; a negative one is
+	// meaningless and rejected. A non-nil DelayLeftOver is therefore guaranteed
+	// positive everywhere.
+	if cfg.DelayLeftOver != nil {
+		switch d := *cfg.DelayLeftOver; {
+		case d < 0:
+			Fatalf("--%s must not be negative (got %v); use 0 to disable the deadline-interrupt feature",
+				MinerDelayLeftOverFlag.Name, d)
+		case d == 0:
+			cfg.DelayLeftOver = nil
+		}
 	}
 	// BBT: phase-metrics — enable the per-block InfluxDB profiler only when an
 	// endpoint is supplied. The remaining flags carry defaults, so a bare
