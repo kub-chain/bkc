@@ -529,20 +529,8 @@ func (c *Clique) verifyCascadingFields(chain consensus.ChainHeaderReader, header
 		if len(header.Extra) < extraVanity {
 			return errMissingVanity
 		}
-		eip1559Cfg := eip1559.DefaultEIP1559Config()
-		if baseFee := new(big.Int).SetBytes(header.Extra[0:16]); baseFee.Sign() > 0 {
-			eip1559Cfg.BaseFee = baseFee
-		}
-		if elasticity := binary.BigEndian.Uint64(header.Extra[16:24]); elasticity > 0 {
-			eip1559Cfg.ElasticityMultiplier = elasticity
-		}
-		if denom := binary.BigEndian.Uint64(header.Extra[24:32]); denom > 0 {
-			eip1559Cfg.BaseFeeChangeDenominator = denom
-		}
-		chain.Config().ElasticityMultiplier = eip1559Cfg.ElasticityMultiplier
-		chain.Config().BaseFee = eip1559Cfg.BaseFee
-		chain.Config().BaseFeeChangeDenominator = eip1559Cfg.BaseFeeChangeDenominator
-		if err := eip1559.VerifyEIP1559Header(chain.Config(), parent, header); err != nil {
+		eip1559Cfg := eip1559.HeaderParams(chain.Config(), header)
+		if err := eip1559.VerifyEIP1559HeaderWithParams(chain.Config(), eip1559Cfg, parent, header); err != nil {
 			return err
 		}
 	}

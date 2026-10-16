@@ -1066,18 +1066,23 @@ func (miner *Miner) prepareWork(ctx context.Context, genParams *generateParams, 
 	}
 	// Set baseFee and GasLimit if we are on an EIP-1559 chain
 	if miner.chainConfig.IsLondon(header.Number) {
+		// Price the block with the parameters Prepare writes into its vanity. They
+		// are kept local: miner.chainConfig is shared with the rest of the node.
+		kip1559 := eip1559.HeaderParams(miner.chainConfig, parent)
 		if config, ok := miner.engine.(consensus.EIP1559Config); ok {
 			if p, err := config.EIP1559Config(miner.chain, parent); err == nil {
-				miner.chainConfig.ElasticityMultiplier = p.ElasticityMultiplier
-				miner.chainConfig.BaseFee = p.BaseFee
-				miner.chainConfig.BaseFeeChangeDenominator = p.BaseFeeChangeDenominator
+				kip1559 = eip1559.EIP1559Config{
+					ElasticityMultiplier:     p.ElasticityMultiplier,
+					BaseFee:                  p.BaseFee,
+					BaseFeeChangeDenominator: p.BaseFeeChangeDenominator,
+				}
 			}
 		}
-		header.BaseFee = eip1559.CalcBaseFee(miner.chainConfig, parent)
+		header.BaseFee = eip1559.CalcBaseFeeWithParams(miner.chainConfig, kip1559, parent)
 		if !miner.chainConfig.IsLondon(parent.Number) {
 			// Fork activation: gasLimit didn't represent "2x target" yet, so
 			// rescale by the new elasticity outright to keep target continuous.
-			parentGasLimit := parent.GasLimit * eip1559.ElasticityMultiplier(miner.chainConfig)
+			parentGasLimit := parent.GasLimit * kip1559.ElasticityMultiplier
 			header.GasLimit = core.CalcGasLimit(parentGasLimit, miner.config.GasCeil)
 		}
 	}

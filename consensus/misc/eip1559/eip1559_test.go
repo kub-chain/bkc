@@ -17,6 +17,7 @@
 package eip1559
 
 import (
+	"encoding/binary"
 	"math/big"
 	"testing"
 
@@ -206,10 +207,9 @@ func TestFloorChangeTakesEffectAtOnce(t *testing.T) {
 		{gwei(30), gwei(30), gwei(90), 20_000_000, big.NewInt(90_900_000_000)}, // unchanged floor: +1%
 	}
 	for i, tc := range tests {
-		cfg := configWithElasticity(2)
+		cfg := config()
 		cfg.Clique = &params.CliqueConfig{Period: 3, Epoch: 30000}
-		cfg.BaseFee = tc.floor
-		cfg.BaseFeeChangeDenominator = 100
+		p := EIP1559Config{ElasticityMultiplier: 2, BaseFee: tc.floor, BaseFeeChangeDenominator: 100}
 		parent := &types.Header{
 			Number:   common.Big32,
 			GasLimit: 20_000_000,
@@ -217,9 +217,41 @@ func TestFloorChangeTakesEffectAtOnce(t *testing.T) {
 			BaseFee:  tc.parentBaseFee,
 			Extra:    vanity(tc.parentFloor),
 		}
-		if have := CalcBaseFee(cfg, parent); have.Cmp(tc.want) != 0 {
+		if have := CalcBaseFeeWithParams(cfg, p, parent); have.Cmp(tc.want) != 0 {
 			t.Errorf("test %d: have %v want %v", i, have, tc.want)
 		}
+	}
+}
+
+// TestCalcBaseFeeReadsParentVanity checks that on clique after London,
+// CalcBaseFee prices the child with the parameters in the parent's vanity and
+// ignores the ones in the chain config.
+func TestCalcBaseFeeReadsParentVanity(t *testing.T) {
+	gwei := func(n int64) *big.Int { return new(big.Int).Mul(big.NewInt(n), big.NewInt(params.GWei)) }
+	extra := make([]byte, 32+65)
+	gwei(30).FillBytes(extra[0:16])
+	binary.BigEndian.PutUint64(extra[16:24], 2)
+	binary.BigEndian.PutUint64(extra[24:32], 100)
+
+	cfg := config()
+	cfg.Clique = &params.CliqueConfig{Period: 3, Epoch: 30000}
+	cfg.BaseFee = gwei(500) // must not be used
+	cfg.ElasticityMultiplier = 8
+	cfg.BaseFeeChangeDenominator = 8
+
+	parent := &types.Header{
+		Number:   common.Big32,
+		GasLimit: 20_000_000,
+		GasUsed:  20_000_000, // twice the target at elasticity 2
+		BaseFee:  gwei(90),
+		Extra:    extra,
+	}
+	want := big.NewInt(90_900_000_000) // +1% at D=100
+	if have := CalcBaseFee(cfg, parent); have.Cmp(want) != 0 {
+		t.Errorf("have %v want %v", have, want)
+	}
+	if have := HeaderParams(cfg, parent); have.BaseFee.Cmp(gwei(30)) != 0 || have.ElasticityMultiplier != 2 || have.BaseFeeChangeDenominator != 100 {
+		t.Errorf("header params: have %+v", have)
 	}
 }
 
