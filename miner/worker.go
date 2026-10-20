@@ -82,6 +82,7 @@ var (
 	errBlockInterruptedByNewHead  = errors.New("new head arrived while building block")
 	errBlockInterruptedByRecommit = errors.New("recommit interrupt while building block")
 	errBlockInterruptedByTimeout  = errors.New("timeout while building block")
+	errUnauthorizedSigner         = errors.New("unauthorized signer")
 )
 
 // task contains all information for consensus engine sealing and result submitting.
@@ -730,9 +731,13 @@ func (w *worker) commitWork(interrupt *atomic.Int32, timestamp int64) {
 		random:     common.Hash{},
 		noTxs:      false,
 		interrupt:  genInterrupt,
+		inturnOnly: true,
 	}, false)
 
 	if result.err != nil {
+		if errors.Is(result.err, errUnauthorizedSigner) {
+			return
+		}
 		log.Error("Clique: failed to build sealing block", "err", result.err)
 		return
 	}
@@ -859,6 +864,12 @@ type generateParams struct {
 	// paths (getPending/buildPayload), which keep their original behavior — so
 	// the disabled path stays byte-identical.
 	interrupt *atomic.Int32
+
+	// inturnOnly makes generateWork stop with errUnauthorizedSigner, right after
+	// the header is prepared, when this node may not seal the block. Set by the
+	// clique mining loop only; the payload paths (getPending/buildPayload) build
+	// anyway.
+	inturnOnly bool
 }
 
 // scheduleStopTimer arms a time.AfterFunc that flips the interrupt to
@@ -931,6 +942,17 @@ func (miner *Miner) generateWork(ctx context.Context, genParam *generateParams, 
 	}
 	phases.prepare = time.Since(prepareStart)
 	defer work.discard()
+
+	// Check that this node may seal the block before filling and finalizing it.
+	// FinalizeAndAssemble sends system transactions from the coinbase
+	// (distributeReward), which StakeManager rejects for an address that is not
+	// a validator, so a node that cannot seal would log a failed build on every
+	// block that carries fees.
+	if genParam.inturnOnly {
+		if posa, ok := miner.engine.(consensus.PoSA); ok && !posa.IsInturn(miner.chain, work.header, genParam.coinbase) {
+			return &newPayloadResult{err: errUnauthorizedSigner}
+		}
+	}
 
 	// Check withdrawals fit max block size.
 	// Due to the cap on withdrawal count, this can actually never happen, but we still need to
