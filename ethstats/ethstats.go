@@ -79,6 +79,12 @@ type fullNodeBackend interface {
 	SuggestGasTipCap(ctx context.Context) (*big.Int, error)
 }
 
+// miningNodeBackend is a backend that can tell whether the local miner is
+// sealing blocks, which the stats page shows in its "Is staking" column.
+type miningNodeBackend interface {
+	Mining() bool
+}
+
 // Service implements an Ethereum netstats reporting daemon that pushes local
 // chain statistics up to a monitoring server.
 type Service struct {
@@ -797,6 +803,7 @@ func (s *Service) reportPending(conn *connWrapper) error {
 type nodeStats struct {
 	Active   bool `json:"active"`
 	Syncing  bool `json:"syncing"`
+	Mining   bool `json:"mining"`
 	Peers    int  `json:"peers"`
 	GasPrice int  `json:"gasPrice"`
 	Uptime   int  `json:"uptime"`
@@ -808,8 +815,12 @@ func (s *Service) reportStats(conn *connWrapper) error {
 	// Gather the syncing infos from the local miner instance
 	var (
 		syncing  bool
+		mining   bool
 		gasprice int
 	)
+	if miningBackend, ok := s.backend.(miningNodeBackend); ok {
+		mining = miningBackend.Mining()
+	}
 	// check if backend is a full node
 	if fullBackend, ok := s.backend.(fullNodeBackend); ok {
 		sync := fullBackend.SyncProgress(context.Background())
@@ -831,6 +842,7 @@ func (s *Service) reportStats(conn *connWrapper) error {
 		"id": s.node,
 		"stats": &nodeStats{
 			Active:   true,
+			Mining:   mining,
 			Peers:    s.server.PeerCount(),
 			GasPrice: gasprice,
 			Syncing:  syncing,
