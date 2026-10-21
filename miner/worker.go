@@ -82,6 +82,7 @@ var (
 	errBlockInterruptedByNewHead  = errors.New("new head arrived while building block")
 	errBlockInterruptedByRecommit = errors.New("recommit interrupt while building block")
 	errBlockInterruptedByTimeout  = errors.New("timeout while building block")
+	errUnauthorizedSigner         = errors.New("unauthorized signer")
 )
 
 // task contains all information for consensus engine sealing and result submitting.
@@ -733,6 +734,9 @@ func (w *worker) commitWork(interrupt *atomic.Int32, timestamp int64) {
 	}, false)
 
 	if result.err != nil {
+		if errors.Is(result.err, errUnauthorizedSigner) {
+			return
+		}
 		log.Error("Clique: failed to build sealing block", "err", result.err)
 		return
 	}
@@ -932,6 +936,15 @@ func (miner *Miner) generateWork(ctx context.Context, genParam *generateParams, 
 	phases.prepare = time.Since(prepareStart)
 	defer work.discard()
 
+	// Check that this node may seal the block before filling and finalizing it.
+	// FinalizeAndAssemble sends system transactions from the coinbase
+	// (distributeReward), which StakeManager rejects for an address that is not
+	// a validator, so a node that cannot seal would log a failed build on every
+	// block that carries fees.
+	if posa, ok := miner.engine.(consensus.PoSA); ok && !posa.IsInturn(miner.chain, work.header, genParam.coinbase) {
+		return &newPayloadResult{err: errUnauthorizedSigner}
+	}
+
 	// Check withdrawals fit max block size.
 	// Due to the cap on withdrawal count, this can actually never happen, but we still need to
 	// check to ensure the CL notices there's a problem if the withdrawal cap is ever lifted.
@@ -1066,18 +1079,23 @@ func (miner *Miner) prepareWork(ctx context.Context, genParams *generateParams, 
 	}
 	// Set baseFee and GasLimit if we are on an EIP-1559 chain
 	if miner.chainConfig.IsLondon(header.Number) {
+		// Price the block with the parameters Prepare writes into its vanity. They
+		// are kept local: miner.chainConfig is shared with the rest of the node.
+		kip1559 := eip1559.HeaderParams(miner.chainConfig, parent)
 		if config, ok := miner.engine.(consensus.EIP1559Config); ok {
 			if p, err := config.EIP1559Config(miner.chain, parent); err == nil {
-				miner.chainConfig.ElasticityMultiplier = p.ElasticityMultiplier
-				miner.chainConfig.BaseFee = p.BaseFee
-				miner.chainConfig.BaseFeeChangeDenominator = p.BaseFeeChangeDenominator
+				kip1559 = eip1559.EIP1559Config{
+					ElasticityMultiplier:     p.ElasticityMultiplier,
+					BaseFee:                  p.BaseFee,
+					BaseFeeChangeDenominator: p.BaseFeeChangeDenominator,
+				}
 			}
 		}
-		header.BaseFee = eip1559.CalcBaseFee(miner.chainConfig, parent)
+		header.BaseFee = eip1559.CalcBaseFeeWithParams(miner.chainConfig, kip1559, parent)
 		if !miner.chainConfig.IsLondon(parent.Number) {
 			// Fork activation: gasLimit didn't represent "2x target" yet, so
 			// rescale by the new elasticity outright to keep target continuous.
-			parentGasLimit := parent.GasLimit * eip1559.ElasticityMultiplier(miner.chainConfig)
+			parentGasLimit := parent.GasLimit * kip1559.ElasticityMultiplier
 			header.GasLimit = core.CalcGasLimit(parentGasLimit, miner.config.GasCeil)
 		}
 	}

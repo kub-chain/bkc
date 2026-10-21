@@ -1284,7 +1284,13 @@ func (pool *LegacyPool) runReorg(done chan struct{}, reset *txpoolResetRequest, 
 		pool.dropBelowFloor()
 		if reset.newHead != nil {
 			if pool.chainconfig.IsLondon(new(big.Int).Add(reset.newHead.Number, big.NewInt(1))) {
-				pendingBaseFee := eip1559.CalcBaseFee(pool.chainconfig, reset.newHead)
+				// Price the next block with the floor reset read for it, which can
+				// differ from the one in the head's vanity when governance changes it.
+				kip1559 := eip1559.HeaderParams(pool.chainconfig, reset.newHead)
+				if floor := pool.baseFeeFloor.Load(); floor != nil {
+					kip1559.BaseFee = floor
+				}
+				pendingBaseFee := eip1559.CalcBaseFeeWithParams(pool.chainconfig, kip1559, reset.newHead)
 				pool.priced.SetBaseFee(pendingBaseFee)
 			} else {
 				pool.priced.Reheap()

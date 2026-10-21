@@ -491,6 +491,11 @@ func (b *EthAPIBackend) Engine() consensus.Engine {
 	return b.eth.engine
 }
 
+// Mining reports whether the local miner is sealing blocks.
+func (b *EthAPIBackend) Mining() bool {
+	return b.eth.IsMining()
+}
+
 func (b *EthAPIBackend) CurrentHeader() *types.Header {
 	return b.eth.blockchain.CurrentHeader()
 }

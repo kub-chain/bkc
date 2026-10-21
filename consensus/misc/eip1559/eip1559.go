@@ -17,6 +17,7 @@
 package eip1559
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/big"
@@ -53,10 +54,9 @@ func ElasticityMultiplier(config *params.ChainConfig) uint64 {
 	return params.ElasticityMultiplier
 }
 
-// VerifyEIP1559Header verifies some header attributes which were changed in EIP-1559,
-// - gas limit check
-// - basefee check
-func VerifyEIP1559Header(config *params.ChainConfig, parent, header *types.Header) error {
+// configParams returns the EIP-1559 parameters set in config, with the defaults
+// for the ones it leaves unset.
+func configParams(config *params.ChainConfig) EIP1559Config {
 	eip1559 := DefaultEIP1559Config()
 	if config.ElasticityMultiplier != 0 {
 		eip1559.ElasticityMultiplier = config.ElasticityMultiplier
@@ -67,7 +67,41 @@ func VerifyEIP1559Header(config *params.ChainConfig, parent, header *types.Heade
 	if config.BaseFeeChangeDenominator != 0 {
 		eip1559.BaseFeeChangeDenominator = config.BaseFeeChangeDenominator
 	}
+	return eip1559
+}
 
+// HeaderParams returns the KIP-1559 parameters header was priced with. From
+// London on, a clique header carries them in its extra-data vanity (see clique
+// Prepare): base fee floor [0:16], elasticity multiplier [16:24], base fee change
+// denominator [24:32], a zero taking the default. Any other header takes the
+// parameters set in config.
+func HeaderParams(config *params.ChainConfig, header *types.Header) EIP1559Config {
+	if config.Clique == nil || !config.IsLondon(header.Number) || len(header.Extra) < 32 {
+		return configParams(config)
+	}
+	eip1559 := DefaultEIP1559Config()
+	if baseFee := new(big.Int).SetBytes(header.Extra[0:16]); baseFee.Sign() > 0 {
+		eip1559.BaseFee = baseFee
+	}
+	if elasticity := binary.BigEndian.Uint64(header.Extra[16:24]); elasticity > 0 {
+		eip1559.ElasticityMultiplier = elasticity
+	}
+	if denom := binary.BigEndian.Uint64(header.Extra[24:32]); denom > 0 {
+		eip1559.BaseFeeChangeDenominator = denom
+	}
+	return eip1559
+}
+
+// VerifyEIP1559Header verifies some header attributes which were changed in EIP-1559,
+// - gas limit check
+// - basefee check
+func VerifyEIP1559Header(config *params.ChainConfig, parent, header *types.Header) error {
+	return VerifyEIP1559HeaderWithParams(config, configParams(config), parent, header)
+}
+
+// VerifyEIP1559HeaderWithParams is VerifyEIP1559Header with the header priced
+// with the given parameters instead of the ones in config.
+func VerifyEIP1559HeaderWithParams(config *params.ChainConfig, eip1559 EIP1559Config, parent, header *types.Header) error {
 	// Verify that the gas limit remains within allowed bounds
 	parentGasLimit := parent.GasLimit
 	if !config.IsLondon(parent.Number) {
@@ -90,7 +124,7 @@ func VerifyEIP1559Header(config *params.ChainConfig, parent, header *types.Heade
 		return errors.New("parent header is missing baseFee")
 	}
 	// Verify the baseFee is correct based on the parent header.
-	expectedBaseFee := CalcBaseFee(config, parent)
+	expectedBaseFee := CalcBaseFeeWithParams(config, eip1559, parent)
 	if header.BaseFee.Cmp(expectedBaseFee) != 0 {
 		return fmt.Errorf("invalid baseFee: have %s, want %s, parentBaseFee %s, parentGasUsed %d",
 			header.BaseFee, expectedBaseFee, parent.BaseFee, parent.GasUsed)
@@ -99,18 +133,18 @@ func VerifyEIP1559Header(config *params.ChainConfig, parent, header *types.Heade
 }
 
 // CalcBaseFee calculates the basefee of the header.
+//
+// On clique after London the child is priced with the parameters in parent's
+// vanity (see HeaderParams). The child's own parameters are read off StakeManager
+// at parent's state and can differ from parent's when governance changes them;
+// callers that have read them use CalcBaseFeeWithParams.
 func CalcBaseFee(config *params.ChainConfig, parent *types.Header) *big.Int {
-	eip1559 := DefaultEIP1559Config()
-	if config.ElasticityMultiplier != 0 {
-		eip1559.ElasticityMultiplier = config.ElasticityMultiplier
-	}
-	if config.BaseFee != nil {
-		eip1559.BaseFee = new(big.Int).Set(config.BaseFee)
-	}
-	if config.BaseFeeChangeDenominator != 0 {
-		eip1559.BaseFeeChangeDenominator = config.BaseFeeChangeDenominator
-	}
+	return CalcBaseFeeWithParams(config, HeaderParams(config, parent), parent)
+}
 
+// CalcBaseFeeWithParams calculates the basefee of the child of parent, priced
+// with the given parameters instead of the ones in config.
+func CalcBaseFeeWithParams(config *params.ChainConfig, eip1559 EIP1559Config, parent *types.Header) *big.Int {
 	// If the current block is the first EIP-1559 block, return the BaseFee.
 	if !config.IsLondon(parent.Number) {
 		return new(big.Int).Set(eip1559.BaseFee)
