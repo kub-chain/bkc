@@ -18,6 +18,7 @@ package clique
 
 import (
 	"context"
+	"errors"
 	"math/big"
 	"testing"
 
@@ -48,20 +49,16 @@ func TestEIP1559ConfigReadsParentState(t *testing.T) {
 	)
 	engine.recents.Add(parent.Hash(), &Snapshot{Number: 99, Hash: parent.Hash(), SystemContracts: ctypes.SystemContracts{StakeManager: stakeManager}})
 
-	// Values at the state of N-1 (the parent) and of N-2 (the grandparent).
+	// Only the state of N-1 (the parent) may be read.
 	stateOf := func(h *types.Header) string {
-		switch h.ParentHash {
-		case parent.Hash():
+		if h.ParentHash == parent.Hash() {
 			return "N-1"
-		case grandparent.Hash():
-			return "N-2"
 		}
 		t.Fatalf("parameters read at an unexpected block (parent hash %x)", h.ParentHash)
 		return ""
 	}
 	values := map[string][3]int64{ // elasticity, base fee, denominator
 		"N-1": {4, 40 * params.GWei, 16},
-		"N-2": {2, 25 * params.GWei, 8},
 	}
 	client.EXPECT().GetActiveElasticityMultiplier(gomock.Any(), gomock.Any(), stakeManager).AnyTimes().
 		DoAndReturn(func(_ context.Context, h *types.Header, _ common.Address) (*big.Int, error) {
@@ -89,8 +86,71 @@ func TestEIP1559ConfigReadsParentState(t *testing.T) {
 	if p.BaseFeeChangeDenominator != 16 {
 		t.Errorf("denominator: have %d, want 16 (state of N-1)", p.BaseFeeChangeDenominator)
 	}
-	// The previous elasticity is the one the parent itself was built with.
-	if p.PreviousElasticityMultiplier != 2 {
-		t.Errorf("previous elasticity: have %d, want 2 (state of N-2)", p.PreviousElasticityMultiplier)
+}
+
+// TestKIP1559ParamsCache checks that a complete read of the KIP-1559 parameters
+// is cached by the parent's hash, so block building, the transaction pool and
+// RPC share one set of contract calls per block, and that a failed read is not:
+// it takes the default for EIP1559Config, is reported as unknown by
+// NextBaseFeeFloor, and is retried on the next call.
+func TestKIP1559ParamsCache(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	var (
+		stakeManager = common.HexToAddress("0x5000000000000000000000000000000000000005")
+		parent       = &types.Header{Number: big.NewInt(99)}
+		failing      = &types.Header{Number: big.NewInt(100)}
+		client       = mock.NewMockContractClient(ctrl)
+		engine       = New(params.AllCliqueProtocolChanges, rawdb.NewMemoryDatabase(), nil, client)
+		chain        = &stubChain{config: params.AllCliqueProtocolChanges}
+	)
+	for _, h := range []*types.Header{parent, failing} {
+		engine.recents.Add(h.Hash(), &Snapshot{Number: h.Number.Uint64(), Hash: h.Hash(), SystemContracts: ctypes.SystemContracts{StakeManager: stakeManager}})
+	}
+	// parent: every getter succeeds. failing: the base fee read fails every time.
+	calls := map[common.Hash]int{}
+	read := func(value int64, failBelowParent bool) func(context.Context, *types.Header, common.Address) (*big.Int, error) {
+		return func(_ context.Context, h *types.Header, _ common.Address) (*big.Int, error) {
+			calls[h.ParentHash]++
+			if failBelowParent && h.ParentHash == failing.Hash() {
+				return nil, errors.New("state not available")
+			}
+			return big.NewInt(value), nil
+		}
+	}
+	client.EXPECT().GetActiveElasticityMultiplier(gomock.Any(), gomock.Any(), stakeManager).AnyTimes().DoAndReturn(read(2, false))
+	client.EXPECT().GetActiveBaseFee(gomock.Any(), gomock.Any(), stakeManager).AnyTimes().DoAndReturn(read(50*params.GWei, true))
+	client.EXPECT().GetActiveBaseFeeChangeDenominator(gomock.Any(), gomock.Any(), stakeManager).AnyTimes().DoAndReturn(read(8, false))
+
+	for i := 0; i < 3; i++ {
+		p, err := engine.EIP1559Config(chain, parent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.BaseFee.Cmp(big.NewInt(50*params.GWei)) != 0 || p.ElasticityMultiplier != 2 || p.BaseFeeChangeDenominator != 8 {
+			t.Fatalf("call %d: have %v/%d/%d, want 50 gwei/2/8", i, p.BaseFee, p.ElasticityMultiplier, p.BaseFeeChangeDenominator)
+		}
+		p.BaseFee.SetUint64(1) // a caller changing its copy must not change the cache
+	}
+	if floor, ok := engine.NextBaseFeeFloor(chain, parent); !ok || floor.Cmp(big.NewInt(50*params.GWei)) != 0 {
+		t.Fatalf("floor: have %v (ok %v), want 50 gwei", floor, ok)
+	}
+	if n := calls[parent.Hash()]; n != 3 {
+		t.Fatalf("complete read: %d contract calls, want 3 (one per getter, then cached)", n)
+	}
+
+	if floor, ok := engine.NextBaseFeeFloor(chain, failing); ok {
+		t.Fatalf("floor of a failed read reported as known: %v", floor)
+	}
+	p, err := engine.EIP1559Config(chain, failing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.BaseFee.Uint64() != params.InitialBaseFee {
+		t.Fatalf("failed base fee read: have %v, want the default %d", p.BaseFee, params.InitialBaseFee)
+	}
+	if n := calls[failing.Hash()]; n != 6 {
+		t.Fatalf("failed read: %d contract calls, want 6 (not cached, so read again)", n)
 	}
 }

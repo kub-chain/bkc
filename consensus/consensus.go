@@ -146,10 +146,9 @@ type PoSA interface {
 
 // EIP1559Params carries the on-chain configurable EIP-1559 parameters.
 type EIP1559Params struct {
-	ElasticityMultiplier         uint64
-	PreviousElasticityMultiplier uint64 // effective value as of parent's own parent; 0 = unknown/unchanged
-	BaseFee                      *big.Int
-	BaseFeeChangeDenominator     uint64
+	ElasticityMultiplier     uint64
+	BaseFee                  *big.Int
+	BaseFeeChangeDenominator uint64
 }
 
 // EIP1559Config is implemented by consensus engines that source their EIP-1559
@@ -157,4 +156,12 @@ type EIP1559Params struct {
 // instead of hardcoded chain-config constants.
 type EIP1559Config interface {
 	EIP1559Config(chain ChainHeaderReader, parent *types.Header) (*EIP1559Params, error)
+}
+
+// BaseFeeFloorReader is implemented by engines whose base fee floor is set by
+// on-chain governance. NextBaseFeeFloor returns the floor the child of parent is
+// priced with; ok is false when it cannot be read (no state at parent, no
+// governance contract), and the caller has to fall back on what it knows.
+type BaseFeeFloorReader interface {
+	NextBaseFeeFloor(chain ChainHeaderReader, parent *types.Header) (floor *big.Int, ok bool)
 }

@@ -119,6 +119,38 @@ func TestBlockGasLimits(t *testing.T) {
 	}
 }
 
+// TestElasticityChangeKeepsGasLimit checks that an elasticity set by governance
+// after London does not rescale the gas limit: whatever the elasticity, a block
+// keeps the usual per-block bound around its parent's gas limit.
+func TestElasticityChangeKeepsGasLimit(t *testing.T) {
+	initial := new(big.Int).SetUint64(params.InitialBaseFee)
+	parent := &types.Header{GasLimit: 60_000_000, GasUsed: 30_000_000, BaseFee: initial, Number: big.NewInt(10)}
+	for _, elasticity := range []uint64{1, 2, 4} {
+		for _, tc := range []struct {
+			gasLimit uint64
+			ok       bool
+		}{
+			{60_000_000, true},
+			{60_058_592, true},  // Upper limit
+			{60_058_593, false}, // Upper limit +1
+			{59_941_408, true},  // Lower limit
+			{59_941_407, false}, // Lower limit -1
+			{60_000_000 * 2, false},
+			{60_000_000 / 2, false},
+		} {
+			header := &types.Header{GasLimit: tc.gasLimit, Number: big.NewInt(11)}
+			header.BaseFee = CalcBaseFee(configWithElasticity(elasticity), parent)
+			err := VerifyEIP1559Header(configWithElasticity(elasticity), parent, header)
+			if tc.ok && err != nil {
+				t.Errorf("elasticity %d, gas limit %d: expected valid header: %v", elasticity, tc.gasLimit, err)
+			}
+			if !tc.ok && err == nil {
+				t.Errorf("elasticity %d, gas limit %d: expected invalid header", elasticity, tc.gasLimit)
+			}
+		}
+	}
+}
+
 // TestCalcBaseFee assumes all blocks are 1559-blocks
 func TestCalcBaseFee(t *testing.T) {
 	tests := []struct {
@@ -148,6 +180,71 @@ func TestCalcBaseFee(t *testing.T) {
 		}
 		if have, want := CalcBaseFee(configWithElasticity(test.elasticity), parent), big.NewInt(test.expectedBaseFee); have.Cmp(want) != 0 {
 			t.Errorf("test %d: have %d  want %d, ", i, have, want)
+		}
+	}
+}
+
+// TestFloorChangeTakesEffectAtOnce checks that the block carrying a new base fee
+// floor starts from that floor, whichever way it moved, and that the following
+// blocks move from it at 1/denominator again.
+func TestFloorChangeTakesEffectAtOnce(t *testing.T) {
+	gwei := func(n int64) *big.Int { return new(big.Int).Mul(big.NewInt(n), big.NewInt(params.GWei)) }
+	vanity := func(floor *big.Int) []byte {
+		extra := make([]byte, 32+65)
+		floor.FillBytes(extra[:16])
+		return extra
+	}
+	tests := []struct {
+		parentFloor, floor, parentBaseFee *big.Int
+		parentGasUsed                     uint64
+		want                              *big.Int
+	}{
+		{gwei(90), gwei(30), gwei(90), 0, gwei(30)},                            // floor lowered: drop to it at once
+		{gwei(30), gwei(90), gwei(35), 0, gwei(90)},                            // floor raised
+		{gwei(30), gwei(40), gwei(80), 20_000_000, gwei(40)},                   // floor raised below a loaded base fee
+		{gwei(30), gwei(30), gwei(90), 0, big.NewInt(89_100_000_000)},          // unchanged floor: -1% (D=100)
+		{gwei(30), gwei(30), gwei(90), 20_000_000, big.NewInt(90_900_000_000)}, // unchanged floor: +1%
+	}
+	for i, tc := range tests {
+		cfg := configWithElasticity(2)
+		cfg.Clique = &params.CliqueConfig{Period: 3, Epoch: 30000}
+		cfg.BaseFee = tc.floor
+		cfg.BaseFeeChangeDenominator = 100
+		parent := &types.Header{
+			Number:   common.Big32,
+			GasLimit: 20_000_000,
+			GasUsed:  tc.parentGasUsed,
+			BaseFee:  tc.parentBaseFee,
+			Extra:    vanity(tc.parentFloor),
+		}
+		if have := CalcBaseFee(cfg, parent); have.Cmp(tc.want) != 0 {
+			t.Errorf("test %d: have %v want %v", i, have, tc.want)
+		}
+	}
+}
+
+// TestMinTip checks that on BKC (clique) the configured minimum gas price counts
+// the base fee towards it after London, while elsewhere it stays the minimum tip.
+func TestMinTip(t *testing.T) {
+	gwei := func(n int64) *big.Int { return big.NewInt(n * params.GWei) }
+	clique := config()
+	clique.Clique = &params.CliqueConfig{Period: 3, Epoch: 30000}
+	tests := []struct {
+		config            *params.ChainConfig
+		minPrice, baseFee *big.Int
+		want              *big.Int
+	}{
+		{clique, gwei(25), gwei(30), gwei(0)},    // floor above the price: no tip needed
+		{clique, gwei(25), gwei(25), gwei(0)},    // equal
+		{clique, gwei(25), gwei(10), gwei(15)},   // floor below the price: the rest as tip
+		{clique, gwei(25), nil, gwei(25)},        // before London: the price itself
+		{config(), gwei(25), gwei(30), gwei(25)}, // not clique: upstream, a minimum tip
+		{clique, nil, gwei(30), nil},             // unset price stays unset
+	}
+	for i, tc := range tests {
+		have := MinTip(tc.config, tc.minPrice, tc.baseFee)
+		if (have == nil) != (tc.want == nil) || (have != nil && have.Cmp(tc.want) != 0) {
+			t.Errorf("test %d: have %v want %v", i, have, tc.want)
 		}
 	}
 }

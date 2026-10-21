@@ -74,12 +74,10 @@ func VerifyEIP1559Header(config *params.ChainConfig, parent, header *types.Heade
 		// Fork activation: gasLimit didn't represent "2x target" yet, so
 		// rescale by the new elasticity outright to keep target continuous.
 		parentGasLimit = parent.GasLimit * eip1559.ElasticityMultiplier
-	} else if config.PreviousElasticityMultiplier != 0 && config.PreviousElasticityMultiplier != eip1559.ElasticityMultiplier {
-		// Elasticity changed via governance after London was already active:
-		// rescale gasLimit by the ratio of new/old so the target stays
-		// continuous across the change, same reasoning as fork activation.
-		parentGasLimit = parent.GasLimit * eip1559.ElasticityMultiplier / config.PreviousElasticityMultiplier
 	}
+	// A governance change of the elasticity does not rescale the gas limit: only
+	// the gas target (gasLimit / elasticity) moves, and the gas limit keeps the
+	// usual per-block bound.
 	if err := misc.VerifyGaslimit(parentGasLimit, header.GasLimit); err != nil {
 		return err
 	}
@@ -116,6 +114,15 @@ func CalcBaseFee(config *params.ChainConfig, parent *types.Header) *big.Int {
 	// If the current block is the first EIP-1559 block, return the BaseFee.
 	if !config.IsLondon(parent.Number) {
 		return new(big.Int).Set(eip1559.BaseFee)
+	}
+	// KIP-1559: when governance changes the base fee floor, the block that first
+	// carries the new floor starts from it directly instead of moving towards it
+	// at 1/denominator per block. The parent's floor is in its extra-data vanity
+	// [0:16] (see clique Prepare).
+	if config.Clique != nil && len(parent.Extra) >= 16 {
+		if parentFloor := new(big.Int).SetBytes(parent.Extra[:16]); parentFloor.Sign() > 0 && parentFloor.Cmp(eip1559.BaseFee) != 0 {
+			return new(big.Int).Set(eip1559.BaseFee)
+		}
 	}
 
 	var (
@@ -155,4 +162,26 @@ func CalcBaseFee(config *params.ChainConfig, parent *types.Header) *big.Int {
 		}
 		return newBaseFee
 	}
+}
+
+// MinTip returns the minimum gas tip a node asks for, given minPrice, the minimum
+// gas price it is configured with (--miner.gasprice, --txpool.pricelimit), and the
+// base fee of the block the tip is for (nil before London).
+//
+// Upstream treats minPrice as a minimum tip once London is active. On BKC
+// (clique) it keeps its pre-London meaning, a minimum total gas price: the base
+// fee counts towards it and only the rest is asked as tip. Otherwise a node
+// configured with the pre-London 25 gwei minimum asks for 25 gwei on top of the
+// KIP-1559 base fee, and mines no transaction paying less than baseFee + 25 gwei.
+func MinTip(config *params.ChainConfig, minPrice, baseFee *big.Int) *big.Int {
+	if minPrice == nil {
+		return nil
+	}
+	if config.Clique == nil || baseFee == nil {
+		return new(big.Int).Set(minPrice)
+	}
+	if tip := new(big.Int).Sub(minPrice, baseFee); tip.Sign() > 0 {
+		return tip
+	}
+	return new(big.Int)
 }

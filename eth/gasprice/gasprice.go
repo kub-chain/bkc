@@ -24,6 +24,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/lru"
+	"github.com/ethereum/go-ethereum/consensus/misc/eip1559"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -66,6 +67,7 @@ type Oracle struct {
 	backend     OracleBackend
 	lastHead    common.Hash
 	lastPrice   *big.Int
+	minPrice    *big.Int // configured start price (--miner.gasprice)
 	maxPrice    *big.Int
 	ignorePrice *big.Int
 	cacheLock   sync.RWMutex
@@ -142,6 +144,7 @@ func NewOracle(backend OracleBackend, params Config, startPrice *big.Int) *Oracl
 	return &Oracle{
 		backend:          backend,
 		lastPrice:        startPrice,
+		minPrice:         startPrice,
 		maxPrice:         maxPrice,
 		ignorePrice:      ignorePrice,
 		checkBlocks:      blocks,
@@ -179,6 +182,14 @@ func (oracle *Oracle) SuggestTipCap(ctx context.Context) (*big.Int, error) {
 	if headHash == lastHead {
 		return new(big.Int).Set(lastPrice), nil
 	}
+	// Blocks with nothing to sample repeat the last price. On BKC the configured
+	// price is a minimum total gas price (see eip1559.MinTip), so they use the tip
+	// it leaves above the base fee instead: carrying the pre-London price over
+	// would suggest it on top of the base fee.
+	fallback := lastPrice
+	if config := oracle.backend.ChainConfig(); config.Clique != nil && head.BaseFee != nil {
+		fallback = eip1559.MinTip(config, oracle.minPrice, head.BaseFee)
+	}
 	var (
 		sent, exp int
 		number    = head.Number.Uint64()
@@ -204,7 +215,7 @@ func (oracle *Oracle) SuggestTipCap(ctx context.Context) (*big.Int, error) {
 		// - All the transactions included are sent by the miner itself.
 		// In these cases, use the latest calculated price for sampling.
 		if len(res.values) == 0 {
-			res.values = []*big.Int{lastPrice}
+			res.values = []*big.Int{fallback}
 		}
 		// Besides, in order to collect enough data for sampling, if nothing
 		// meaningful returned, try to query more blocks. But the maximum
@@ -217,7 +228,7 @@ func (oracle *Oracle) SuggestTipCap(ctx context.Context) (*big.Int, error) {
 		}
 		results = append(results, res.values...)
 	}
-	price := lastPrice
+	price := fallback
 	if len(results) > 0 {
 		slices.SortFunc(results, func(a, b *big.Int) int { return a.Cmp(b) })
 		price = results[(len(results)-1)*oracle.percentile/100]

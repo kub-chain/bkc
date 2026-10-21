@@ -19,6 +19,7 @@ package legacypool
 
 import (
 	"errors"
+	"fmt"
 	"maps"
 	"math"
 	"math/big"
@@ -29,6 +30,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/prque"
+	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/consensus/misc/eip1559"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/state"
@@ -86,6 +88,7 @@ var (
 	pendingReplaceMeter   = metrics.NewRegisteredMeter("txpool/pending/replace", nil)
 	pendingRateLimitMeter = metrics.NewRegisteredMeter("txpool/pending/ratelimit", nil) // Dropped due to rate limiting
 	pendingNofundsMeter   = metrics.NewRegisteredMeter("txpool/pending/nofunds", nil)   // Dropped due to out-of-funds
+	underFloorMeter       = metrics.NewRegisteredMeter("txpool/underfloor", nil)        // Dropped due to a fee cap below the base fee floor
 
 	// Metrics for the queued pool
 	queuedDiscardMeter   = metrics.NewRegisteredMeter("txpool/queued/discard", nil)
@@ -239,6 +242,7 @@ type LegacyPool struct {
 	mu          sync.RWMutex
 
 	currentHead   atomic.Pointer[types.Header] // Current head of the blockchain
+	baseFeeFloor  atomic.Pointer[big.Int]      // KIP-1559 base fee floor of the next block, nil when there is none
 	currentState  *state.StateDB               // Current state in the blockchain head
 	pendingNonces *noncer                      // Pending state tracking virtual nonces
 	reserver      txpool.Reserver              // Address reserver to ensure exclusivity across subpools
@@ -331,6 +335,7 @@ func (pool *LegacyPool) Init(gasTip uint64, head *types.Header, reserver txpool.
 		return err
 	}
 	pool.currentHead.Store(head)
+	pool.baseFeeFloor.Store(pool.nextBaseFeeFloor(head))
 	pool.currentState = statedb
 	pool.pendingNonces = newNoncer(statedb)
 
@@ -430,13 +435,19 @@ func (pool *LegacyPool) SetGasTip(tip *big.Int) {
 	// If the min miner fee increased, remove transactions below the new threshold
 	if newTip.Cmp(old) > 0 {
 		// pool.priced is sorted by GasFeeCap, so we have to iterate through pool.all instead
-		drop := pool.all.TxsBelowTip(tip)
+		drop := pool.all.TxsBelowTip(pool.minTip(pool.currentHead.Load()))
 		for _, tx := range drop {
 			pool.removeTx(tx.Hash(), false, true)
 		}
 		pool.priced.Removed(len(drop))
 	}
 	log.Info("Legacy pool tip threshold updated", "tip", newTip)
+}
+
+// minTip returns the minimum gas tip a new transaction must offer at head: the
+// configured threshold, less the base fee on BKC (see eip1559.MinTip).
+func (pool *LegacyPool) minTip(head *types.Header) *big.Int {
+	return eip1559.MinTip(pool.chainconfig, pool.gasTip.Load().ToBig(), head.BaseFee)
 }
 
 // Nonce returns the next nonce of an account, with all transactions executable
@@ -566,9 +577,18 @@ func (pool *LegacyPool) ValidateTxBasics(tx *types.Transaction) error {
 			1<<types.DynamicFeeTxType |
 			1<<types.SetCodeTxType,
 		MaxSize: txMaxSize,
-		MinTip:  pool.gasTip.Load().ToBig(),
+		MinTip:  pool.minTip(pool.currentHead.Load()),
 	}
-	return txpool.ValidateTransaction(tx, pool.currentHead.Load(), pool.signer, opts)
+	if err := txpool.ValidateTransaction(tx, pool.currentHead.Load(), pool.signer, opts); err != nil {
+		return err
+	}
+	// The base fee never goes below the floor, so a fee cap under it can never
+	// be included. Refuse it, with an error that reaches the sender, rather than
+	// let it sit in the pool and hold up the sender's later nonces.
+	if floor := pool.baseFeeFloor.Load(); floor != nil && tx.GasFeeCapIntCmp(floor) < 0 {
+		return fmt.Errorf("%w: max fee per gas %v below the base fee floor %v", txpool.ErrTxGasPriceTooLow, tx.GasFeeCap(), floor)
+	}
+	return nil
 }
 
 // validateTx checks whether a transaction is valid according to the consensus
@@ -1261,6 +1281,7 @@ func (pool *LegacyPool) runReorg(done chan struct{}, reset *txpoolResetRequest, 
 	// because of another transaction (e.g. higher gas price).
 	if reset != nil {
 		pool.demoteUnexecutables()
+		pool.dropBelowFloor()
 		if reset.newHead != nil {
 			if pool.chainconfig.IsLondon(new(big.Int).Add(reset.newHead.Number, big.NewInt(1))) {
 				pendingBaseFee := eip1559.CalcBaseFee(pool.chainconfig, reset.newHead)
@@ -1392,6 +1413,7 @@ func (pool *LegacyPool) reset(oldHead, newHead *types.Header) {
 		return
 	}
 	pool.currentHead.Store(newHead)
+	pool.baseFeeFloor.Store(pool.nextBaseFeeFloor(newHead))
 	pool.currentState = statedb
 	pool.pendingNonces = newNoncer(statedb)
 
@@ -1530,6 +1552,61 @@ func (pool *LegacyPool) truncateQueue() {
 		if !hasPending {
 			pool.reserver.Release(addr)
 		}
+	}
+}
+
+// nextBaseFeeFloor returns the KIP-1559 base fee floor of the block after head,
+// or nil when there is none (not clique, or before London). It is the value
+// StakeManager's schedule has at head's state, which the producer writes into
+// the vanity of that block. When the engine cannot read it (no state yet, or
+// during startup), the floor head carries in its own vanity stands in, which
+// lags a governance change by one block.
+func (pool *LegacyPool) nextBaseFeeFloor(head *types.Header) *big.Int {
+	if pool.chainconfig.Clique == nil || !pool.chainconfig.IsLondon(new(big.Int).Add(head.Number, common.Big1)) {
+		return nil
+	}
+	if chain, ok := pool.chain.(interface {
+		consensus.ChainHeaderReader
+		Engine() consensus.Engine
+	}); ok {
+		if reader, ok := chain.Engine().(consensus.BaseFeeFloorReader); ok {
+			if floor, ok := reader.NextBaseFeeFloor(chain, head); ok {
+				return floor
+			}
+		}
+	}
+	if pool.chainconfig.IsLondon(head.Number) && len(head.Extra) >= 16 {
+		if floor := new(big.Int).SetBytes(head.Extra[:16]); floor.Sign() > 0 {
+			return floor
+		}
+	}
+	return nil
+}
+
+// dropBelowFloor removes the transactions whose fee cap is below the base fee
+// floor of the next block. The base fee never goes below the floor, so they can
+// never be included, and while they stay they hold up every later nonce of their
+// sender. They only get there when governance raises the floor: new ones are
+// refused by ValidateTxBasics. The sender's later transactions are moved to the
+// queue, from which they return once the sender replaces the dropped nonce.
+func (pool *LegacyPool) dropBelowFloor() {
+	floor := pool.baseFeeFloor.Load()
+	if floor == nil {
+		return
+	}
+	var hashes []common.Hash
+	pool.all.Range(func(hash common.Hash, tx *types.Transaction) bool {
+		if tx.GasFeeCapIntCmp(floor) < 0 {
+			hashes = append(hashes, hash)
+		}
+		return true
+	})
+	for _, hash := range hashes {
+		pool.removeTx(hash, true, true)
+	}
+	if len(hashes) > 0 {
+		underFloorMeter.Mark(int64(len(hashes)))
+		log.Info("Dropped transactions below the base fee floor", "count", len(hashes), "floor", floor)
 	}
 }
 

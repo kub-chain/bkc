@@ -609,10 +609,9 @@ type ChainConfig struct {
 	BlobScheduleConfig *BlobScheduleConfig `json:"blobSchedule,omitempty"`
 
 	//KIP-1559 Config
-	BaseFee                      *big.Int `json:"baseFee,omitempty"`
-	ElasticityMultiplier         uint64   `json:"elasticityMultiplier,omitempty"`
-	BaseFeeChangeDenominator     uint64   `json:"baseFeeChangeDenominator,omitempty"`
-	PreviousElasticityMultiplier uint64   `json:"-"` // transient: effective value one block earlier, for gasLimit rescale detection
+	BaseFee                  *big.Int `json:"baseFee,omitempty"`
+	ElasticityMultiplier     uint64   `json:"elasticityMultiplier,omitempty"`
+	BaseFeeChangeDenominator uint64   `json:"baseFeeChangeDenominator,omitempty"`
 }
 
 // EthashConfig is the consensus engine configs for proof-of-work based sealing.
