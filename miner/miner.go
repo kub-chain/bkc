@@ -63,12 +63,12 @@ type Config struct {
 	// (Finalize + Seal + broadcast). Writing the block to disk happens after
 	// seal in resultLoop and is excluded — it does not compress this slack.
 	//
-	// Pointer + omitempty so the field can be left absent in TOML/JSON configs
-	// (nil = feature off, experimental opt-in). A non-nil value causes the
-	// clique mining loop to interrupt transaction packing at
+	// On by default (DefaultDelayLeftOver); nil = feature off, set by
+	// --miner.delayleftover 0 or DelayLeftOver = 0 in the TOML config. A non-nil
+	// value causes the clique mining loop to interrupt transaction packing at
 	// header.Time - *DelayLeftOver, shipping whatever has been applied so far so
 	// the block seals on schedule. When non-nil it is guaranteed positive,
-	// validated at flag-parse time in cmd/utils.setMiner.
+	// normalised at flag-parse time in cmd/utils.setMiner.
 	//
 	// Matches bnb-chain/bsc/miner/minerconfig.Config.DelayLeftOver.
 	DelayLeftOver *time.Duration `toml:",omitempty"`
@@ -93,10 +93,8 @@ type BlockProfileConfig struct {
 	Tags     map[string]string // static tags attached to every point, e.g. {"node":"val-1"}
 }
 
-// DefaultDelayLeftOver is the recommended starter value for 1s clique blocks on
-// this fork. Used only as the displayed default for the --miner.delayleftover
-// CLI flag; it is NOT applied automatically when the field is nil — the feature
-// is experimental and opt-in.
+// DefaultDelayLeftOver is the default DelayLeftOver for 1s clique blocks on
+// this fork, applied through DefaultConfig.
 //
 // BBT: deadline-interrupt — tune per node after measuring p99 of
 // FinalizeAndAssemble under load.
@@ -113,6 +111,9 @@ var DefaultConfig = Config{
 	// run 3 rounds.
 	Recommit:          2 * time.Second,
 	NewPayloadTimeout: 2 * time.Second,
+
+	// BBT: deadline-interrupt — on by default.
+	DelayLeftOver: func() *time.Duration { d := DefaultDelayLeftOver; return &d }(),
 }
 
 // Miner creates blocks and submits them to the consensus engine for sealing.
