@@ -731,7 +731,6 @@ func (w *worker) commitWork(interrupt *atomic.Int32, timestamp int64) {
 		random:     common.Hash{},
 		noTxs:      false,
 		interrupt:  genInterrupt,
-		inturnOnly: true,
 	}, false)
 
 	if result.err != nil {
@@ -864,12 +863,6 @@ type generateParams struct {
 	// paths (getPending/buildPayload), which keep their original behavior — so
 	// the disabled path stays byte-identical.
 	interrupt *atomic.Int32
-
-	// inturnOnly makes generateWork stop with errUnauthorizedSigner, right after
-	// the header is prepared, when this node may not seal the block. Set by the
-	// clique mining loop only; the payload paths (getPending/buildPayload) build
-	// anyway.
-	inturnOnly bool
 }
 
 // scheduleStopTimer arms a time.AfterFunc that flips the interrupt to
@@ -948,10 +941,8 @@ func (miner *Miner) generateWork(ctx context.Context, genParam *generateParams, 
 	// (distributeReward), which StakeManager rejects for an address that is not
 	// a validator, so a node that cannot seal would log a failed build on every
 	// block that carries fees.
-	if genParam.inturnOnly {
-		if posa, ok := miner.engine.(consensus.PoSA); ok && !posa.IsInturn(miner.chain, work.header, genParam.coinbase) {
-			return &newPayloadResult{err: errUnauthorizedSigner}
-		}
+	if posa, ok := miner.engine.(consensus.PoSA); ok && !posa.IsInturn(miner.chain, work.header, genParam.coinbase) {
+		return &newPayloadResult{err: errUnauthorizedSigner}
 	}
 
 	// Check withdrawals fit max block size.
