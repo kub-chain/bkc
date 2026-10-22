@@ -544,6 +544,10 @@ func (api *ConsensusAPI) GetBlobsV1(hashes []common.Hash) ([]*engine.BlobAndProo
 	if len(hashes) > 128 {
 		return nil, engine.TooLargeRequest.With(fmt.Errorf("requested blob count too large: %v", len(hashes)))
 	}
+	// A node without a blob pool (clique) has no blobs to serve.
+	if api.eth.BlobTxPool() == nil {
+		return make([]*engine.BlobAndProofV1, len(hashes)), nil
+	}
 	blobs, _, proofs, err := api.eth.BlobTxPool().GetBlobs(hashes, types.BlobSidecarVersion0)
 	if err != nil {
 		return nil, engine.InvalidParams.With(err)
@@ -611,6 +615,14 @@ func (api *ConsensusAPI) GetBlobsV3(hashes []common.Hash) ([]*engine.BlobAndProo
 func (api *ConsensusAPI) getBlobs(hashes []common.Hash, v2 bool) ([]*engine.BlobAndProofV2, error) {
 	if len(hashes) > 128 {
 		return nil, engine.TooLargeRequest.With(fmt.Errorf("requested blob count too large: %v", len(hashes)))
+	}
+	// A node without a blob pool (clique) has no blobs to serve: a miss for v2,
+	// which allows no partial response, and all nulls for v3.
+	if api.eth.BlobTxPool() == nil {
+		if v2 {
+			return nil, nil
+		}
+		return make([]*engine.BlobAndProofV2, len(hashes)), nil
 	}
 	available := api.eth.BlobTxPool().AvailableBlobs(hashes)
 	getBlobsRequestedCounter.Inc(int64(len(hashes)))
