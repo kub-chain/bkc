@@ -20,6 +20,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -31,7 +32,7 @@ import (
 // EIP1559Config holds configurable EIP-1559 parameters that can be read from
 // the StakeManagerV4 contract storage. Zero values mean "use defaults".
 type EIP1559Config struct {
-	ElasticityMultiplier     uint64   // slot 9  — gas target = gasLimit / elasticity
+	ElasticityMultiplier     uint64   // slot 9  — per-mille; gas target = gasLimit * 1000 / elasticity
 	BaseFee                  *big.Int // slot 10 — floor for baseFee
 	BaseFeeChangeDenominator uint64   // slot 16 — max base fee change per block = 1/denominator
 }
@@ -52,6 +53,26 @@ func ElasticityMultiplier(config *params.ChainConfig) uint64 {
 		return config.ElasticityMultiplier
 	}
 	return params.ElasticityMultiplier
+}
+
+// GasTarget returns the gas target of a block with the given gas limit, for an
+// elasticity in per-mille: gasLimit * 1000 / elasticity, rounded down.
+//
+// The elasticity comes from a header's vanity or from the contract, so it is
+// not trusted to be in range. A zero elasticity takes the default, a target
+// that does not fit in a uint64 saturates, and the target is never below 1:
+// CalcBaseFee divides by it.
+func GasTarget(gasLimit, elasticity uint64) uint64 {
+	if elasticity == 0 {
+		elasticity = params.ElasticityMultiplier
+	}
+	target := new(big.Int).SetUint64(gasLimit)
+	target.Mul(target, big.NewInt(params.ElasticityMultiplierDenominator))
+	target.Div(target, new(big.Int).SetUint64(elasticity))
+	if !target.IsUint64() {
+		return math.MaxUint64
+	}
+	return max(target.Uint64(), 1)
 }
 
 // configParams returns the EIP-1559 parameters set in config, with the defaults
@@ -102,17 +123,14 @@ func VerifyEIP1559Header(config *params.ChainConfig, parent, header *types.Heade
 // VerifyEIP1559HeaderWithParams is VerifyEIP1559Header with the header priced
 // with the given parameters instead of the ones in config.
 func VerifyEIP1559HeaderWithParams(config *params.ChainConfig, eip1559 EIP1559Config, parent, header *types.Header) error {
-	// Verify that the gas limit remains within allowed bounds
-	parentGasLimit := parent.GasLimit
-	if !config.IsLondon(parent.Number) {
-		// Fork activation: gasLimit didn't represent "2x target" yet, so
-		// rescale by the new elasticity outright to keep target continuous.
-		parentGasLimit = parent.GasLimit * eip1559.ElasticityMultiplier
-	}
-	// A governance change of the elasticity does not rescale the gas limit: only
-	// the gas target (gasLimit / elasticity) moves, and the gas limit keeps the
-	// usual per-block bound.
-	if err := misc.VerifyGaslimit(parentGasLimit, header.GasLimit); err != nil {
+	// Verify that the gas limit remains within allowed bounds.
+	//
+	// Neither the fork nor a governance change of the elasticity rescales the gas
+	// limit: only the gas target (gasLimit * 1000 / elasticity) moves, and the gas
+	// limit keeps the usual per-block bound. Upstream multiplies the parent's limit
+	// by the elasticity at the fork to keep the target continuous; on BKC that
+	// would grow block capacity by the elasticity instead, 25% at 1250.
+	if err := misc.VerifyGaslimit(parent.GasLimit, header.GasLimit); err != nil {
 		return err
 	}
 	// Verify the header is not malformed
@@ -160,7 +178,7 @@ func CalcBaseFeeWithParams(config *params.ChainConfig, eip1559 EIP1559Config, pa
 	}
 
 	var (
-		parentGasTarget          = parent.GasLimit / eip1559.ElasticityMultiplier
+		parentGasTarget          = GasTarget(parent.GasLimit, eip1559.ElasticityMultiplier)
 		parentGasTargetBig       = new(big.Int).SetUint64(parentGasTarget)
 		baseFeeChangeDenominator = new(big.Int).SetUint64(eip1559.BaseFeeChangeDenominator)
 	)

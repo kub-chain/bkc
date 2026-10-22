@@ -53,12 +53,12 @@ func (c *headerChain) GetTd(common.Hash, uint64) *big.Int              { return 
 func gwei(n int64) *big.Int { return new(big.Int).Mul(big.NewInt(n), big.NewInt(params.GWei)) }
 
 // kip1559Header returns an unsigned London clique header carrying floor in its
-// vanity, with elasticity 2 and denominator 100, using exactly its gas target,
+// vanity, with elasticity 2000 (2) and denominator 100, using exactly its gas target,
 // so its child keeps its base fee.
 func kip1559Header(number uint64, parent common.Hash, floor *big.Int) *types.Header {
 	extra := make([]byte, extraVanity+extraSeal)
 	floor.FillBytes(extra[0:16])
-	binary.BigEndian.PutUint64(extra[16:24], 2)
+	binary.BigEndian.PutUint64(extra[16:24], 2000)
 	binary.BigEndian.PutUint64(extra[24:32], 100)
 	return &types.Header{
 		ParentHash: parent,

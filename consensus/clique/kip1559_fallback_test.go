@@ -26,7 +26,8 @@ import (
 )
 
 // The headers below are a real pair from a devnet running with an on-chain
-// elasticity of 4. Block 33,580,536 filled 217,348,812 of a 223,697,019 gas
+// elasticity of 4. That devnet predates the per-mille elasticity and stored a
+// plain 4; the same elasticity is 4000 today. Block 33,580,536 filled 217,348,812 of a 223,697,019 gas
 // limit, and 33,580,537 carried a base fee of 30,865,945,702 and a gas limit
 // 218,453 lower -- exactly the parent/1024 step, so the header is at the edge
 // of what VerifyGaslimit allows.
@@ -78,7 +79,7 @@ func fallbackConfig() *params.ChainConfig {
 func TestKIP1559FallbackDiverges(t *testing.T) {
 	parent := fallbackParent()
 
-	onChain := onChainConfig(4)
+	onChain := onChainConfig(4000)
 	if got := eip1559.CalcBaseFee(onChain, parent); got.Uint64() != fallbackObservedFee {
 		t.Fatalf("on-chain parameters do not reproduce the chain: got %d, chain carried %d", got, fallbackObservedFee)
 	}
@@ -87,7 +88,7 @@ func TestKIP1559FallbackDiverges(t *testing.T) {
 	if fell.Uint64() == fallbackObservedFee {
 		t.Fatalf("fallback agreed with the on-chain parameters (%d); this test no longer proves anything", fell)
 	}
-	t.Logf("on-chain elasticity 4 -> baseFee %d (matches the chain)", fallbackObservedFee)
+	t.Logf("on-chain elasticity 4000 -> baseFee %d (matches the chain)", fallbackObservedFee)
 	t.Logf("fallback elasticity %d -> baseFee %d", params.ElasticityMultiplier, fell)
 
 	// The divergence is not confined to the base fee: the header the chain
@@ -121,11 +122,11 @@ func TestKIP1559ElasticityDisagreementSplits(t *testing.T) {
 	parent := fallbackParent()
 
 	seen := make(map[uint64][]uint64)
-	for _, elasticity := range []uint64{1, 2, 4, 8} {
+	for _, elasticity := range []uint64{1000, 2000, 4000, 8000} {
 		fee := eip1559.CalcBaseFee(onChainConfig(elasticity), parent).Uint64()
 		seen[fee] = append(seen[fee], elasticity)
 		t.Logf("elasticity %d -> target %d, baseFee %d",
-			elasticity, parent.GasLimit/elasticity, fee)
+			elasticity, eip1559.GasTarget(parent.GasLimit, elasticity), fee)
 	}
 	for fee, elasticities := range seen {
 		if len(elasticities) > 1 {

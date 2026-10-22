@@ -610,7 +610,7 @@ type ChainConfig struct {
 
 	//KIP-1559 Config
 	BaseFee                  *big.Int `json:"baseFee,omitempty"`
-	ElasticityMultiplier     uint64   `json:"elasticityMultiplier,omitempty"`
+	ElasticityMultiplier     uint64   `json:"elasticityMultiplier,omitempty"` // per-mille: 1000 = 1, 1250 = 1.25
 	BaseFeeChangeDenominator uint64   `json:"baseFeeChangeDenominator,omitempty"`
 }
 
