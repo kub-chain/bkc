@@ -1091,13 +1091,9 @@ func (miner *Miner) prepareWork(ctx context.Context, genParams *generateParams, 
 				}
 			}
 		}
+		// The fork block keeps the gas limit computed above: KIP-1559 does not
+		// rescale it by the elasticity (see VerifyEIP1559HeaderWithParams).
 		header.BaseFee = eip1559.CalcBaseFeeWithParams(miner.chainConfig, kip1559, parent)
-		if !miner.chainConfig.IsLondon(parent.Number) {
-			// Fork activation: gasLimit didn't represent "2x target" yet, so
-			// rescale by the new elasticity outright to keep target continuous.
-			parentGasLimit := parent.GasLimit * kip1559.ElasticityMultiplier
-			header.GasLimit = core.CalcGasLimit(parentGasLimit, miner.config.GasCeil)
-		}
 	}
 	// Run the consensus preparation with the default or customized consensus engine.
 	// Note that the `header.Time` may be changed.

@@ -18,6 +18,7 @@ package eip1559
 
 import (
 	"encoding/binary"
+	"math"
 	"math/big"
 	"testing"
 
@@ -56,11 +57,10 @@ func config() *params.ChainConfig {
 	return config
 }
 
-// configWithElasticity is config with the elasticity pinned, for the cases that
-// need a gas target below the gas limit. copyConfig leaves the EIP-1559 fields
-// zero, so config() alone runs at the chain default, which on this chain is an
-// elasticity of 1 -- the target is then the whole gas limit and a block can
-// never exceed it.
+// configWithElasticity is config with the elasticity pinned, in per-mille.
+// copyConfig leaves the EIP-1559 fields zero, so config() alone runs at the
+// chain default, which on this chain is an elasticity of 1250 -- a gas target
+// of 80% of the gas limit.
 func configWithElasticity(elasticity uint64) *params.ChainConfig {
 	config := config()
 	config.ElasticityMultiplier = elasticity
@@ -78,10 +78,9 @@ func TestBlockGasLimits(t *testing.T) {
 		gasLimit  uint64
 		ok        bool
 	}{
-		// Transitions from non-london to london. The gas limit is rescaled by the
-		// elasticity so that the gas target carries over unchanged; at an
-		// elasticity of 1 the target already is the whole gas limit, so nothing
-		// is rescaled and the usual per-block bound applies (parent/1024).
+		// Transitions from non-london to london. KIP-1559 does not rescale the
+		// gas limit by the elasticity at the fork, so the usual per-block bound
+		// applies (parent/1024).
 		{10000000, 4, 10000000, true},  // No change
 		{10000000, 4, 10009764, true},  // Upper limit
 		{10000000, 4, 10009765, false}, // Upper +1
@@ -126,7 +125,7 @@ func TestBlockGasLimits(t *testing.T) {
 func TestElasticityChangeKeepsGasLimit(t *testing.T) {
 	initial := new(big.Int).SetUint64(params.InitialBaseFee)
 	parent := &types.Header{GasLimit: 60_000_000, GasUsed: 30_000_000, BaseFee: initial, Number: big.NewInt(10)}
-	for _, elasticity := range []uint64{1, 2, 4} {
+	for _, elasticity := range []uint64{1000, 1250, 2000, 4000} {
 		for _, tc := range []struct {
 			gasLimit uint64
 			ok       bool
@@ -152,6 +151,30 @@ func TestElasticityChangeKeepsGasLimit(t *testing.T) {
 	}
 }
 
+// TestGasTarget checks the per-mille gas target, including the elasticities a
+// header's vanity can carry that the contract would never allow.
+func TestGasTarget(t *testing.T) {
+	tests := []struct {
+		gasLimit, elasticity, want uint64
+	}{
+		{90_000_000, 1000, 90_000_000},         // 1: target = limit
+		{90_000_000, 1250, 72_000_000},         // 1.25: 80%
+		{90_000_000, 2000, 45_000_000},         // 2: half
+		{90_000_000, 3000, 30_000_000},         // 3: a third
+		{90_000_000, 0, 72_000_000},            // zero takes the default
+		{10, 3000, 3},                          // rounds down
+		{1, 1_000_000, 1},                      // never zero
+		{math.MaxUint64, 1000, math.MaxUint64}, // no overflow in the product
+		{math.MaxUint64, 1, math.MaxUint64},    // saturates
+		{math.MaxUint64 / 1000, 1, math.MaxUint64 / 1000 * 1000},
+	}
+	for i, tc := range tests {
+		if have := GasTarget(tc.gasLimit, tc.elasticity); have != tc.want {
+			t.Errorf("test %d: GasTarget(%d, %d) = %d, want %d", i, tc.gasLimit, tc.elasticity, have, tc.want)
+		}
+	}
+}
+
 // TestCalcBaseFee assumes all blocks are 1559-blocks
 func TestCalcBaseFee(t *testing.T) {
 	tests := []struct {
@@ -161,16 +184,21 @@ func TestCalcBaseFee(t *testing.T) {
 		parentGasUsed   uint64
 		expectedBaseFee int64
 	}{
-		// At an elasticity of 1 the target is the whole gas limit, so a block can
-		// never exceed it: the base fee only ever falls, and it cannot fall below
-		// the configured floor, so in practice it does not move.
-		{1, params.InitialBaseFee, 20000000, 20000000, params.InitialBaseFee}, // usage == target
-		{1, params.InitialBaseFee, 20000000, 10000000, params.InitialBaseFee}, // below target, held at the floor
-		// At an elasticity of 2 the target is half the limit, so a block past it
-		// raises the fee: 30 gwei * (11M-10M)/10M / 100.
-		{2, params.InitialBaseFee, 20000000, 10000000, params.InitialBaseFee}, // usage == target
-		{2, params.InitialBaseFee, 20000000, 9000000, params.InitialBaseFee},  // below target, held at the floor
-		{2, params.InitialBaseFee, 20000000, 11000000, 30030000000},           // above target
+		// At an elasticity of 1000 (1) the target is the whole gas limit, so a
+		// block can never exceed it: the base fee only ever falls, and it cannot
+		// fall below the configured floor, so in practice it does not move.
+		{1000, params.InitialBaseFee, 20000000, 20000000, params.InitialBaseFee}, // usage == target
+		{1000, params.InitialBaseFee, 20000000, 10000000, params.InitialBaseFee}, // below target, held at the floor
+		// At an elasticity of 1250 (1.25) the target is 80% of the limit, 16M, so
+		// a full block raises the fee: 30 gwei * (20M-16M)/16M / 100.
+		{1250, params.InitialBaseFee, 20000000, 16000000, params.InitialBaseFee}, // usage == target
+		{1250, params.InitialBaseFee, 20000000, 10000000, params.InitialBaseFee}, // below target, held at the floor
+		{1250, params.InitialBaseFee, 20000000, 20000000, 30075000000},           // full block
+		// At an elasticity of 2000 (2) the target is half the limit, so a block
+		// past it raises the fee: 30 gwei * (11M-10M)/10M / 100.
+		{2000, params.InitialBaseFee, 20000000, 10000000, params.InitialBaseFee}, // usage == target
+		{2000, params.InitialBaseFee, 20000000, 9000000, params.InitialBaseFee},  // below target, held at the floor
+		{2000, params.InitialBaseFee, 20000000, 11000000, 30030000000},           // above target
 	}
 	for i, test := range tests {
 		parent := &types.Header{
@@ -209,7 +237,7 @@ func TestFloorChangeTakesEffectAtOnce(t *testing.T) {
 	for i, tc := range tests {
 		cfg := config()
 		cfg.Clique = &params.CliqueConfig{Period: 3, Epoch: 30000}
-		p := EIP1559Config{ElasticityMultiplier: 2, BaseFee: tc.floor, BaseFeeChangeDenominator: 100}
+		p := EIP1559Config{ElasticityMultiplier: 2000, BaseFee: tc.floor, BaseFeeChangeDenominator: 100}
 		parent := &types.Header{
 			Number:   common.Big32,
 			GasLimit: 20_000_000,
@@ -230,13 +258,13 @@ func TestCalcBaseFeeReadsParentVanity(t *testing.T) {
 	gwei := func(n int64) *big.Int { return new(big.Int).Mul(big.NewInt(n), big.NewInt(params.GWei)) }
 	extra := make([]byte, 32+65)
 	gwei(30).FillBytes(extra[0:16])
-	binary.BigEndian.PutUint64(extra[16:24], 2)
+	binary.BigEndian.PutUint64(extra[16:24], 2000)
 	binary.BigEndian.PutUint64(extra[24:32], 100)
 
 	cfg := config()
 	cfg.Clique = &params.CliqueConfig{Period: 3, Epoch: 30000}
 	cfg.BaseFee = gwei(500) // must not be used
-	cfg.ElasticityMultiplier = 8
+	cfg.ElasticityMultiplier = 8000
 	cfg.BaseFeeChangeDenominator = 8
 
 	parent := &types.Header{
@@ -250,7 +278,7 @@ func TestCalcBaseFeeReadsParentVanity(t *testing.T) {
 	if have := CalcBaseFee(cfg, parent); have.Cmp(want) != 0 {
 		t.Errorf("have %v want %v", have, want)
 	}
-	if have := HeaderParams(cfg, parent); have.BaseFee.Cmp(gwei(30)) != 0 || have.ElasticityMultiplier != 2 || have.BaseFeeChangeDenominator != 100 {
+	if have := HeaderParams(cfg, parent); have.BaseFee.Cmp(gwei(30)) != 0 || have.ElasticityMultiplier != 2000 || have.BaseFeeChangeDenominator != 100 {
 		t.Errorf("header params: have %+v", have)
 	}
 }
