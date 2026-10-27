@@ -37,6 +37,7 @@ import (
 	"github.com/ethereum/go-ethereum/internal/ethapi/override"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/ethereum/go-ethereum/trie"
 )
 
 const (
@@ -116,53 +117,6 @@ type simOpts struct {
 	TraceTransfers         bool
 	Validation             bool
 	ReturnFullTransactions bool
-}
-
-// simChainHeadReader implements ChainHeaderReader which is needed as input for FinalizeAndAssemble.
-type simChainHeadReader struct {
-	context.Context
-	Backend
-}
-
-func (m *simChainHeadReader) Config() *params.ChainConfig {
-	return m.Backend.ChainConfig()
-}
-
-func (m *simChainHeadReader) CurrentHeader() *types.Header {
-	return m.Backend.CurrentHeader()
-}
-
-func (m *simChainHeadReader) GetHeader(hash common.Hash, number uint64) *types.Header {
-	header, err := m.Backend.HeaderByNumber(m.Context, rpc.BlockNumber(number))
-	if err != nil || header == nil {
-		return nil
-	}
-	if header.Hash() != hash {
-		return nil
-	}
-	return header
-}
-
-func (m *simChainHeadReader) GetHeaderByNumber(number uint64) *types.Header {
-	header, err := m.Backend.HeaderByNumber(m.Context, rpc.BlockNumber(number))
-	if err != nil {
-		return nil
-	}
-	return header
-}
-
-func (m *simChainHeadReader) GetHeaderByHash(hash common.Hash) *types.Header {
-	header, err := m.Backend.HeaderByHash(m.Context, hash)
-	if err != nil {
-		return nil
-	}
-	return header
-}
-
-// GetTd shadows the promoted Backend.GetTd(ctx, hash) with the shape
-// consensus.ChainHeaderReader expects.
-func (m *simChainHeadReader) GetTd(hash common.Hash, number uint64) *big.Int {
-	return m.Backend.GetTd(m.Context, hash)
 }
 
 // gasBudget tracks the remaining gas allowed across all simulated blocks.
@@ -424,13 +378,17 @@ func (sim *simulator) processBlock(ctx context.Context, block *simBlock, header,
 		Transactions: txes,
 		Withdrawals:  *block.BlockOverrides.Withdrawals,
 	}
-	chainHeadReader := &simChainHeadReader{ctx, sim.b}
-	// The engine may append system transactions and return their receipts; a
-	// simulated block reports its results through callResults, so they are dropped.
-	b, _, err := sim.b.Engine().FinalizeAndAssemble(ctx, chainHeadReader, header, sim.state, blockBody, receipts)
-	if err != nil {
-		return nil, nil, nil, err
+	if sim.chainConfig.IsShanghai(header.Number, header.Time) && blockBody.Withdrawals == nil {
+		blockBody.Withdrawals = make([]*types.Withdrawal, 0)
 	}
+	// Assemble the block from the simulated state without the consensus engine,
+	// as BSC does. Clique's FinalizeAndAssemble appends system transactions
+	// (distributeReward, slash, commitSpan) signed by the sealer: an RPC node has
+	// no key to sign them with and fails, and a validator would sign them for an
+	// RPC caller. It also reads the clique snapshot of the parent, which does not
+	// exist for a simulated parent.
+	header.Root = sim.state.IntermediateRoot(true)
+	b := types.NewBlock(header, blockBody, receipts, trie.NewStackTrie(nil))
 	repairLogs(callResults, b.Hash())
 	return b, callResults, senders, nil
 }
