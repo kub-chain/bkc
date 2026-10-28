@@ -21,6 +21,7 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -4180,5 +4181,51 @@ func TestGetStorageValues(t *testing.T) {
 	}, latest)
 	if err == nil {
 		t.Fatal("expected error for exceeding slot limit")
+	}
+}
+
+// TestSimulateV1KIP1559Floor checks that every simulated block on a clique
+// chain is priced with the governed KIP-1559 params in the head's vanity, not
+// the seed values: from the 2nd block on the parent is a simulated header.
+func TestSimulateV1KIP1559Floor(t *testing.T) {
+	floor := big.NewInt(50 * params.GWei) // governed floor, above the 30 gwei seed
+	vanity := make([]byte, 32)
+	floor.FillBytes(vanity[0:16])
+	binary.BigEndian.PutUint64(vanity[16:24], params.ElasticityMultiplier)
+	binary.BigEndian.PutUint64(vanity[24:32], params.BaseFeeChangeDenominator)
+
+	var (
+		acc       = newTestAccount()
+		recipient = common.Address{0xbb, 0xbb}
+		gspec     = &core.Genesis{
+			Config:    params.AllCliqueProtocolChanges,
+			ExtraData: append(vanity, make([]byte, crypto.SignatureLength)...),
+			GasLimit:  30_000_000,
+			BaseFee:   floor,
+			Alloc:     types.GenesisAlloc{acc.addr: {Balance: big.NewInt(params.Ether)}},
+		}
+	)
+	backend := newTestBackend(t, 0, gspec, ethash.NewFaker(), nil)
+	stateDB, baseHeader, err := backend.StateAndHeaderByNumberOrHash(context.Background(), rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sim := &simulator{
+		b:           backend,
+		state:       stateDB,
+		base:        baseHeader,
+		chainConfig: backend.ChainConfig(),
+		budget:      newGasBudget(0),
+		validate:    true,
+	}
+	call := TransactionArgs{From: &acc.addr, To: &recipient, Value: (*hexutil.Big)(big.NewInt(1)), Gas: newUint64(params.TxGas), MaxFeePerGas: (*hexutil.Big)(big.NewInt(100 * params.GWei))}
+	results, err := sim.execute(context.Background(), []simBlock{{Calls: []TransactionArgs{call}}, {Calls: []TransactionArgs{call}}, {Calls: []TransactionArgs{call}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, r := range results {
+		if r.Block.BaseFee().Cmp(floor) < 0 {
+			t.Errorf("simulated block %d: base fee %v below the governed floor %v", i+1, r.Block.BaseFee(), floor)
+		}
 	}
 }
