@@ -387,6 +387,19 @@ func IsPoSASystemTx(engine consensus.Engine, chain consensus.ChainHeaderReader, 
 	return isSystem
 }
 
+// PreparePoSASystemTxs makes the state changes the engine makes before a
+// block's system txs (on a fork block: the contracts it installs). Replays
+// that run system txs outside Finalize call it once, before the first one.
+func PreparePoSASystemTxs(engine consensus.Engine, chain consensus.ChainHeaderReader, header *types.Header, statedb *state.StateDB) error {
+	p, ok := engine.(interface {
+		PrepareSystemTxs(consensus.ChainHeaderReader, *types.Header, *state.StateDB) error
+	})
+	if !ok {
+		return nil
+	}
+	return p.PrepareSystemTxs(chain, header, statedb)
+}
+
 // ApplySystemTx re-executes a PoSA system transaction the way the consensus
 // engine executes it when it imports the block
 // (consensus/clique/contract.ContractClient.applyTransaction), so re-execution

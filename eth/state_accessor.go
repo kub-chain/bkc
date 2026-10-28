@@ -265,17 +265,25 @@ func (eth *Ethereum) stateAtTransaction(ctx context.Context, block *types.Block,
 	}
 	// Recompute transactions up to the target index.
 	signer := types.MakeSigner(eth.blockchain.Config(), block.Number(), block.Time())
+	prepared := false
 	for idx, tx := range block.Transactions() {
+		msg, _ := core.TransactionToMessage(tx, signer, block.BaseFee())
+		isSystem := msg.From == context.Coinbase && core.IsPoSASystemTx(eth.Engine(), eth.BlockChain(), tx, block.Header())
+		// Before the first system tx, make the changes the engine makes there
+		// (contracts a fork block installs), also when that tx is the one asked for.
+		if isSystem && !prepared {
+			if err := core.PreparePoSASystemTxs(eth.Engine(), eth.BlockChain(), block.Header(), statedb); err != nil {
+				return nil, vm.BlockContext{}, nil, nil, fmt.Errorf("prepare system transactions: %v", err)
+			}
+			prepared = true
+		}
 		if idx == txIndex {
 			return tx, context, statedb, release, nil
 		}
-		// Assemble the transaction call message and return if the requested offset
-		msg, _ := core.TransactionToMessage(tx, signer, block.BaseFee())
-
 		// Not yet the searched for transaction, execute on top of the current state.
 		// PoSA system txs run the way the engine runs them (see core.ApplySystemTx).
 		statedb.SetTxContext(tx.Hash(), idx)
-		if msg.From == context.Coinbase && core.IsPoSASystemTx(eth.Engine(), eth.BlockChain(), tx, block.Header()) {
+		if isSystem {
 			if _, err := core.ApplySystemTx(evm, statedb, tx, msg.From, block.Number(), block.Hash(), block.Time()); err != nil {
 				return nil, vm.BlockContext{}, nil, nil, fmt.Errorf("system transaction %#x failed: %v", tx.Hash(), err)
 			}

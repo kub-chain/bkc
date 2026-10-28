@@ -63,6 +63,9 @@ type testBackend struct {
 
 	refHook func() // Hook is invoked when the requested state is referenced
 	relHook func() // Hook is invoked when the requested state is released
+
+	systemTo common.Address       // txs to this address are PoSA system txs
+	prepare  func(*state.StateDB) // what the engine does before a block's system txs
 }
 
 // newTestBackend creates a new test backend. OBS: After test is done, teardown must be
@@ -171,7 +174,16 @@ func (b *testBackend) StateAtBlock(ctx context.Context, block *types.Block, base
 	return statedb, release, nil
 }
 
-func (b *testBackend) IsSystemTx(tx *types.Transaction, header *types.Header) bool { return false }
+func (b *testBackend) IsSystemTx(tx *types.Transaction, header *types.Header) bool {
+	return b.systemTo != (common.Address{}) && tx.To() != nil && *tx.To() == b.systemTo
+}
+
+func (b *testBackend) PrepareSystemTxs(header *types.Header, statedb *state.StateDB) error {
+	if b.prepare != nil {
+		b.prepare(statedb)
+	}
+	return nil
+}
 
 func (b *testBackend) StateAtTransaction(ctx context.Context, block *types.Block, txIndex int) (*types.Transaction, vm.BlockContext, *state.StateDB, StateReleaseFunc, error) {
 	parent := b.chain.GetBlock(block.ParentHash(), block.NumberU64()-1)
