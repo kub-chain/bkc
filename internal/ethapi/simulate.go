@@ -219,6 +219,13 @@ func (sim *simulator) processBlock(ctx context.Context, block *simBlock, header,
 	// Set header fields that depend only on parent block.
 	// Parent hash is needed for evm.GetHashFn to work.
 	header.ParentHash = parent.Hash()
+	// A clique block carries its KIP-1559 params (floor, elasticity, denominator)
+	// in the extra-data vanity, and the next block is priced with them. Copy the
+	// parent's, so the next simulated block isn't priced with the seed values.
+	// Governance can't change the params inside a simulation.
+	if sim.chainConfig.Clique != nil && sim.chainConfig.IsLondon(parent.Number) && len(parent.Extra) >= 32 && len(header.Extra) == 0 {
+		header.Extra = common.CopyBytes(parent.Extra[:32])
+	}
 	if sim.chainConfig.IsLondon(header.Number) {
 		// In non-validation mode base fee is set to 0 if it is not overridden.
 		// This is because it creates an edge case in EVM where gasPrice < baseFee.
