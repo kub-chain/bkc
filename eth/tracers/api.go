@@ -93,6 +93,30 @@ type Backend interface {
 	// re-execution can run it with core.ApplySystemTx instead of ApplyMessage,
 	// which refuses its 2^63-1 gas after Osaka (EIP-7825).
 	IsSystemTx(tx *types.Transaction, header *types.Header) bool
+
+	// PrepareSystemTxs makes the state changes the engine makes before a
+	// block's system txs: the contracts a fork block installs.
+	PrepareSystemTxs(header *types.Header, statedb *state.StateDB) error
+}
+
+// systemTxPrep runs Backend.PrepareSystemTxs once per block, before its first
+// system tx, so a replayed system tx sees the same code as when the block was
+// made (a fork block installs contracts in Finalize, after the user txs).
+type systemTxPrep struct {
+	backend Backend
+	header  *types.Header
+	done    bool
+}
+
+func (p *systemTxPrep) before(statedb *state.StateDB) error {
+	if p.done {
+		return nil
+	}
+	p.done = true
+	if err := p.backend.PrepareSystemTxs(p.header, statedb); err != nil {
+		return fmt.Errorf("prepare system transactions: %w", err)
+	}
+	return nil
 }
 
 // API is the collection of tracing APIs exposed over the private debugging endpoint.
@@ -279,8 +303,15 @@ func (api *API) traceChain(start, end *types.Block, config *TraceConfig, closed 
 					blockCtx = core.NewEVMBlockContext(task.block.Header(), api.chainContext(ctx), nil)
 				)
 				// Trace all the transactions contained within
+				prep := &systemTxPrep{backend: api.backend, header: task.block.Header()}
 				for i, tx := range task.block.Transactions() {
 					msg, _ := core.TransactionToMessage(tx, signer, task.block.BaseFee())
+					if api.isSystemTx(tx, msg.From, task.block.Header()) {
+						if err := prep.before(task.statedb); err != nil {
+							task.results[i] = &txTraceResult{TxHash: tx.Hash(), Error: err.Error()}
+							break
+						}
+					}
 					txctx := &Context{
 						BlockHash:   task.block.Hash(),
 						BlockNumber: task.block.Number(),
@@ -557,6 +588,7 @@ func (api *API) IntermediateRoots(ctx context.Context, hash common.Hash, config 
 	if chainConfig.IsPrague(block.Number(), block.Time()) {
 		core.ProcessParentBlockHash(block.ParentHash(), evm)
 	}
+	prep := &systemTxPrep{backend: api.backend, header: block.Header()}
 	for i, tx := range block.Transactions() {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -565,7 +597,9 @@ func (api *API) IntermediateRoots(ctx context.Context, hash common.Hash, config 
 		statedb.SetTxContext(tx.Hash(), i)
 		var err error
 		if api.isSystemTx(tx, msg.From, block.Header()) {
-			_, err = core.ApplySystemTx(evm, statedb, tx, msg.From, block.Number(), block.Hash(), block.Time())
+			if err = prep.before(statedb); err == nil {
+				_, err = core.ApplySystemTx(evm, statedb, tx, msg.From, block.Number(), block.Hash(), block.Time())
+			}
 		} else {
 			_, err = core.ApplyMessage(evm, msg, nil)
 		}
@@ -644,9 +678,15 @@ func (api *API) traceBlock(ctx context.Context, block *types.Block, config *Trac
 		signer    = types.MakeSigner(api.backend.ChainConfig(), block.Number(), block.Time())
 		results   = make([]*txTraceResult, len(txs))
 	)
+	prep := &systemTxPrep{backend: api.backend, header: block.Header()}
 	for i, tx := range txs {
 		// Generate the next state snapshot fast without tracing
 		msg, _ := core.TransactionToMessage(tx, signer, block.BaseFee())
+		if api.isSystemTx(tx, msg.From, block.Header()) {
+			if err := prep.before(statedb); err != nil {
+				return nil, err
+			}
+		}
 		txctx := &Context{
 			BlockHash:   blockHash,
 			BlockNumber: block.Number(),
@@ -712,8 +752,17 @@ func (api *API) traceBlockParallel(ctx context.Context, block *types.Block, stat
 	blockCtx := core.NewEVMBlockContext(block.Header(), api.chainContext(ctx), nil)
 	evm := vm.NewEVM(blockCtx, statedb, api.backend.ChainConfig(), vm.Config{})
 
+	prep := &systemTxPrep{backend: api.backend, header: block.Header()}
 txloop:
 	for i, tx := range txs {
+		// Before the first system tx, the worker's copy must include what the
+		// engine changes there (see systemTxPrep).
+		if from, _ := types.Sender(signer, tx); api.isSystemTx(tx, from, block.Header()) {
+			if err := prep.before(statedb); err != nil {
+				failed = err
+				break txloop
+			}
+		}
 		// Send the trace task over for execution
 		task := &txTraceTask{statedb: statedb.Copy(), index: i}
 		select {
@@ -728,7 +777,9 @@ txloop:
 		statedb.SetTxContext(tx.Hash(), i)
 		var err error
 		if api.isSystemTx(tx, msg.From, block.Header()) {
-			_, err = core.ApplySystemTx(evm, statedb, tx, msg.From, block.Number(), block.Hash(), block.Time())
+			if err = prep.before(statedb); err == nil {
+				_, err = core.ApplySystemTx(evm, statedb, tx, msg.From, block.Number(), block.Hash(), block.Time())
+			}
 		} else {
 			_, err = core.ApplyMessage(evm, msg, nil)
 		}
@@ -813,6 +864,7 @@ func (api *API) standardTraceBlockToFile(ctx context.Context, block *types.Block
 	if chainConfig.IsPrague(block.Number(), block.Time()) {
 		core.ProcessParentBlockHash(block.ParentHash(), evm)
 	}
+	prep := &systemTxPrep{backend: api.backend, header: block.Header()}
 	for i, tx := range block.Transactions() {
 		// Prepare the transaction for un-traced execution
 		msg, _ := core.TransactionToMessage(tx, signer, block.BaseFee())
@@ -821,7 +873,9 @@ func (api *API) standardTraceBlockToFile(ctx context.Context, block *types.Block
 			statedb.SetTxContext(tx.Hash(), i)
 			var err error
 			if api.isSystemTx(tx, msg.From, block.Header()) {
-				_, err = core.ApplySystemTx(evm, statedb, tx, msg.From, block.Number(), block.Hash(), block.Time())
+				if err = prep.before(statedb); err == nil {
+					_, err = core.ApplySystemTx(evm, statedb, tx, msg.From, block.Number(), block.Hash(), block.Time())
+				}
 			} else {
 				_, err = core.ApplyMessage(evm, msg, nil)
 			}
@@ -857,7 +911,9 @@ func (api *API) standardTraceBlockToFile(ctx context.Context, block *types.Block
 		// Execute the transaction and flush any traces to disk
 		statedb.SetTxContext(tx.Hash(), i)
 		if api.isSystemTx(tx, msg.From, block.Header()) {
-			_, err = core.ApplySystemTx(evm, statedb, tx, msg.From, block.Number(), block.Hash(), block.Time())
+			if err = prep.before(statedb); err == nil {
+				_, err = core.ApplySystemTx(evm, statedb, tx, msg.From, block.Number(), block.Hash(), block.Time())
+			}
 		} else {
 			if tracer.OnTxStart != nil {
 				tracer.OnTxStart(evm.GetVMContext(), tx, msg.From)

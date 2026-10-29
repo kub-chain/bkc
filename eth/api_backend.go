@@ -513,6 +513,11 @@ func (b *EthAPIBackend) IsSystemTx(tx *types.Transaction, header *types.Header) 
 	return core.IsPoSASystemTx(b.eth.Engine(), b.eth.BlockChain(), tx, header)
 }
 
+// PrepareSystemTxs makes the state changes the engine makes before a block's system txs.
+func (b *EthAPIBackend) PrepareSystemTxs(header *types.Header, statedb *state.StateDB) error {
+	return core.PreparePoSASystemTxs(b.eth.Engine(), b.eth.BlockChain(), header, statedb)
+}
+
 func (b *EthAPIBackend) RPCTxSyncDefaultTimeout() time.Duration {
 	return b.eth.config.TxSyncDefaultTimeout
 }
