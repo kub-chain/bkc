@@ -63,7 +63,16 @@ const (
 	inmemorySnapshots     = 128                    // Number of recent vote snapshots to keep in memory
 	inmemorySignatures    = 4096                   // Number of recent block signatures to keep in memory
 	inmemoryKIP1559Params = 128                    // Number of recent blocks to keep the KIP-1559 parameters of their child for
-	wiggleTime            = 500 * time.Millisecond // Random delay for out-of-turn signers
+	wiggleTime            = 100 * time.Millisecond // Random delay for out-of-turn signers
+
+	// inturnLateMargin is the head start a late in-turn block needs over the
+	// backup's release to still reach the backup and make it stand down. From
+	// Zurich an in-turn block that would go out later than that is held back
+	// until the backup block shows up (see Seal).
+	inturnLateMargin = 300 * time.Millisecond
+	// inturnLatePoll is how often a held-back in-turn signer checks the chain
+	// for the backup block.
+	inturnLatePoll = 20 * time.Millisecond
 
 	validatorBytesLength = 40 // Validator has 20 bytes for an address and 20 for a power
 	contractBytesLength  = 60 // Bytes length of 3 PoSA contracts (20 each)
@@ -957,13 +966,29 @@ func (c *Clique) isPreviousBlockSlashed(chain consensus.ChainHeaderReader, snap 
 	if !c.config.IsBasel(parent.Number) {
 		return false, nil
 	}
-	if isSpanFirstBlock(c.config, header.Number) {
+	// Before Zurich the first block of a span never carries the penalty, so a
+	// super-node block at the span end is followed within milliseconds instead
+	// of the 2s every other backup block buys. Kept as is before Zurich so a
+	// pre-Zurich sealer stamps exactly what v2.4.0 stamps; from Zurich the span
+	// boundary is penalised like any other height.
+	spanFirst := isSpanFirstBlock(c.config, header.Number)
+	if spanFirst && !c.config.IsZurich(header.Number) {
 		return false, nil
 	}
 	if parent.Coinbase != snap.SystemContracts.SuperNode || !isNoturnDifficulty(parent.Difficulty) {
 		return false, nil
 	}
-	previousInturnSigner := snap.getInturnSigner(header.Number.Uint64() - 1)
+	// snap is the snapshot at the parent. At a span boundary it already holds
+	// the next span's validator set, so the parent's in-turn signer has to be
+	// read from the snapshot before it.
+	inturnSnap := snap
+	if spanFirst {
+		var err error
+		if inturnSnap, err = c.snapshot(chain, parent.Number.Uint64()-1, parent.ParentHash, nil); err != nil {
+			return false, err
+		}
+	}
+	previousInturnSigner := inturnSnap.getInturnSigner(header.Number.Uint64() - 1)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	currentSpan, err := c.contractClient.GetCurrentSpan(ctx, header)
@@ -1517,6 +1542,7 @@ func (c *Clique) Seal(chain consensus.ChainHeaderReader, block *types.Block, res
 	// Sweet, the protocol permits us to sign the block, wait for our time
 	delay := time.Until(time.Unix(int64(header.Time), 0))
 	slashed := false
+	var backupRelease time.Time // zero unless the late in-turn rule applies
 	if chain.Config().IsChaophraya(header.Number) {
 		// The jitter exists so that two backups do not release at the same
 		// instant, the loser seeing the winner's block and standing down. From
@@ -1543,6 +1569,11 @@ func (c *Clique) Seal(chain consensus.ChainHeaderReader, block *types.Block, res
 		if err != nil {
 			return err
 		}
+		if chain.Config().IsZurich(header.Number) && isInturnDifficulty(header.Difficulty) && !slashed {
+			if backupRelease, err = c.backupReleaseTime(chain, snap, header); err != nil {
+				return err
+			}
+		}
 	} else {
 		if header.Difficulty.Cmp(diffNoTurn) == 0 {
 			// It's not our turn explicitly to sign, delay it a bit
@@ -1568,6 +1599,32 @@ func (c *Clique) Seal(chain consensus.ChainHeaderReader, block *types.Block, res
 		case <-stop:
 			return
 		case <-time.After(delay):
+		}
+		// From Zurich a late in-turn signer does not publish over the backup block.
+		// The backup releases its block one period after the slot; an in-turn block
+		// that goes out later than that less inturnLateMargin cannot stop it, and
+		// once both exist the in-turn block wins the fork choice on difficulty and
+		// reorgs the backup block out of every node that already imported it. So
+		// wait for the backup block instead and drop this one when it lands; if
+		// nothing arrives within a period the backup is down and the block is
+		// published anyway so the chain keeps moving.
+		if !backupRelease.IsZero() && !time.Now().Before(backupRelease.Add(-inturnLateMargin)) {
+			until := backupRelease
+			if now := time.Now(); now.After(until) {
+				until = now
+			}
+			until = until.Add(time.Duration(chain.Config().GetBlockPeriod(header.Number)) * time.Second)
+			log.Warn("In-turn block is late, waiting for the backup block before publishing", "number", number,
+				"late", common.PrettyDuration(time.Since(backupRelease)), "until", common.PrettyDuration(time.Until(until)))
+			found, stopped := waitForCompetingBlock(chain, number, until, inturnLatePoll, stop)
+			if stopped {
+				return
+			}
+			if found {
+				log.Warn("Backup block already at this height, dropping the late in-turn block", "number", number)
+				return
+			}
+			log.Warn("No backup block arrived, publishing the late in-turn block", "number", number)
 		}
 		// Post-Chaophraya: out-of-turn or slashed-inturn sealing waits an extra window,
 		// after which only OfficialNode/SuperNode are permitted to publish the block.
@@ -1624,6 +1681,51 @@ func calcDifficulty(snap *Snapshot, signer common.Address) *big.Int {
 		return new(big.Int).Set(diffInTurn)
 	}
 	return new(big.Int).Set(diffNoTurn)
+}
+
+// backupReleaseTime returns the instant the backup signer publishes its block
+// for header's height: the slot time derived from the parent (its timestamp plus
+// the period, plus the penalty that follows an out-of-turn super-node block) plus
+// the out-of-turn window of one period. It is derived from the parent rather than
+// from header.Time because Prepare floors header.Time to the wall clock once the
+// node is behind, which would hide how late the block really is.
+func (c *Clique) backupReleaseTime(chain consensus.ChainHeaderReader, snap *Snapshot, header *types.Header) (time.Time, error) {
+	parent := chain.GetHeader(header.ParentHash, header.Number.Uint64()-1)
+	if parent == nil {
+		return time.Time{}, consensus.ErrUnknownAncestor
+	}
+	period := c.config.GetBlockPeriod(header.Number)
+	slot := parent.Time + period
+	penalised, err := c.isPreviousBlockSlashed(chain, snap, parent, header)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if penalised {
+		slot += 2
+	}
+	return time.Unix(int64(slot+period), 0), nil
+}
+
+// waitForCompetingBlock polls the canonical chain for a block at number until one
+// appears, until passes, or stop is closed. It reports whether a block was found
+// and whether the wait was cut short by stop.
+func waitForCompetingBlock(chain consensus.ChainHeaderReader, number uint64, until time.Time, poll time.Duration, stop <-chan struct{}) (found bool, stopped bool) {
+	deadline := time.NewTimer(time.Until(until))
+	defer deadline.Stop()
+	ticker := time.NewTicker(poll)
+	defer ticker.Stop()
+	for {
+		if chain.GetHeaderByNumber(number) != nil {
+			return true, false
+		}
+		select {
+		case <-stop:
+			return false, true
+		case <-deadline.C:
+			return chain.GetHeaderByNumber(number) != nil, false
+		case <-ticker.C:
+		}
+	}
 }
 
 // SealHash returns the hash of a block prior to it being sealed.
