@@ -26,6 +26,7 @@ import (
 	"github.com/ethereum/go-ethereum/accounts"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus"
+	"github.com/ethereum/go-ethereum/consensus/misc/eip1559"
 	"github.com/ethereum/go-ethereum/consensus/misc/eip4844"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/filtermaps"
@@ -489,6 +490,17 @@ func (b *EthAPIBackend) NewMatcherBackend() filtermaps.MatcherBackend {
 
 func (b *EthAPIBackend) Engine() consensus.Engine {
 	return b.eth.engine
+}
+
+// NextBaseFee returns the base fee of the block after parent, priced the way its
+// producer prices it (see eip1559.CalcNextBaseFee), or nil when that block is
+// not an EIP-1559 block.
+func (b *EthAPIBackend) NextBaseFee(parent *types.Header) *big.Int {
+	config := b.ChainConfig()
+	if !config.IsLondon(new(big.Int).Add(parent.Number, common.Big1)) {
+		return nil
+	}
+	return eip1559.CalcNextBaseFee(config, b.eth.engine, b.eth.blockchain, parent)
 }
 
 // Mining reports whether the local miner is sealing blocks.
