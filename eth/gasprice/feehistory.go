@@ -31,6 +31,7 @@ import (
 	"github.com/ethereum/go-ethereum/consensus/misc/eip4844"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/log"
+	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rpc"
 )
 
@@ -77,6 +78,12 @@ type processedFees struct {
 type txGasAndReward struct {
 	gasUsed uint64
 	reward  *big.Int
+}
+
+// nextBaseFeeBackend is implemented by backends that price the block after a
+// header the way its producer does (see eip1559.CalcNextBaseFee).
+type nextBaseFeeBackend interface {
+	NextBaseFee(parent *types.Header) *big.Int
 }
 
 // processBlock takes a blockFees structure with the blockNumber, the header and optionally
@@ -131,10 +138,27 @@ func (oracle *Oracle) processBlock(bf *blockFees, percentiles []float64) {
 		return
 	}
 
-	sorter := make([]txGasAndReward, len(bf.block.Transactions()))
+	// The PoSA system txs pay no tip and do not bid for block space. Counted, a
+	// distributeReward that uses more gas than the user txs pulls every low
+	// percentile to zero, so leave them and their gas out.
+	var (
+		signer    = types.MakeSigner(config, bf.block.Number(), bf.block.Time())
+		sorter    = make([]txGasAndReward, 0, len(bf.block.Transactions()))
+		systemGas uint64
+	)
 	for i, tx := range bf.block.Transactions() {
+		if isSystemTx(config, signer, bf.block, tx) {
+			systemGas += bf.receipts[i].GasUsed
+			continue
+		}
 		reward, _ := tx.EffectiveGasTip(bf.block.BaseFee())
-		sorter[i] = txGasAndReward{gasUsed: bf.receipts[i].GasUsed, reward: reward}
+		sorter = append(sorter, txGasAndReward{gasUsed: bf.receipts[i].GasUsed, reward: reward})
+	}
+	if len(sorter) == 0 {
+		for i := range bf.results.reward {
+			bf.results.reward[i] = new(big.Int)
+		}
+		return
 	}
 	slices.SortStableFunc(sorter, func(a, b txGasAndReward) int {
 		return a.reward.Cmp(b.reward)
@@ -142,15 +166,30 @@ func (oracle *Oracle) processBlock(bf *blockFees, percentiles []float64) {
 
 	var txIndex int
 	sumGasUsed := sorter[0].gasUsed
-
+	gasUsed := bf.block.GasUsed()
+	if systemGas < gasUsed {
+		gasUsed -= systemGas
+	}
 	for i, p := range percentiles {
-		thresholdGasUsed := uint64(float64(bf.block.GasUsed()) * p / 100)
-		for sumGasUsed < thresholdGasUsed && txIndex < len(bf.block.Transactions())-1 {
+		thresholdGasUsed := uint64(float64(gasUsed) * p / 100)
+		for sumGasUsed < thresholdGasUsed && txIndex < len(sorter)-1 {
 			txIndex++
 			sumGasUsed += sorter[txIndex].gasUsed
 		}
 		bf.results.reward[i] = sorter[txIndex].reward
 	}
+}
+
+// isSystemTx reports whether tx is a PoSA system tx of block: on clique from
+// Chaophraya, a zero-price tx the coinbase sends. The engine also checks that it
+// calls a system contract; leaving that out only adds a zero-price tx of the
+// coinbase's own, which SuggestTipCap ignores too.
+func isSystemTx(config *params.ChainConfig, signer types.Signer, block *types.Block, tx *types.Transaction) bool {
+	if config.Clique == nil || !config.IsChaophraya(block.Number()) || tx.GasFeeCapIntCmp(common.Big0) != 0 {
+		return false
+	}
+	sender, err := types.Sender(signer, tx)
+	return err == nil && sender == block.Coinbase()
 }
 
 // resolveBlockRange resolves the specified block range to absolute block numbers while also
@@ -339,8 +378,14 @@ func (oracle *Oracle) FeeHistory(ctx context.Context, blocks uint64, unresolvedL
 		}
 		i := fees.blockNumber - oldestBlock
 		if fees.results.baseFee != nil {
-			reward[i], baseFee[i], baseFee[i+1], gasUsedRatio[i] = fees.results.reward, fees.results.baseFee, fees.results.nextBaseFee, fees.results.gasUsedRatio
+			reward[i], baseFee[i], gasUsedRatio[i] = fees.results.reward, fees.results.baseFee, fees.results.gasUsedRatio
 			blobGasUsedRatio[i], blobBaseFee[i], blobBaseFee[i+1] = fees.results.blobGasUsedRatio, fees.results.blobBaseFee, fees.results.nextBlobBaseFee
+			// Blocks arrive in any order. The next block's own base fee wins over
+			// the prediction: on clique they differ when governance changes the
+			// KIP-1559 parameters.
+			if baseFee[i+1] == nil {
+				baseFee[i+1] = fees.results.nextBaseFee
+			}
 		} else {
 			// getting no block and no error means we are requesting into the future (might happen because of a reorg)
 			if i < firstMissing {
@@ -350,6 +395,21 @@ func (oracle *Oracle) FeeHistory(ctx context.Context, blocks uint64, unresolvedL
 	}
 	if firstMissing == 0 {
 		return common.Big0, nil, nil, nil, nil, nil, nil
+	}
+	// processBlock predicts the base fee after a block from its header alone. On
+	// clique after London the producer prices that block with the KIP-1559
+	// parameters it reads off StakeManager, which differ from the header's on the
+	// block after a governance change. Only the prediction past the newest block
+	// is left in the result, so ask the backend for that one.
+	if b, ok := oracle.backend.(nextBaseFeeBackend); ok {
+		newest := oldestBlock + firstMissing - 1
+		if pendingBlock == nil || newest < pendingBlock.NumberU64() {
+			if header, _ := oracle.backend.HeaderByNumber(ctx, rpc.BlockNumber(newest)); header != nil {
+				if fee := b.NextBaseFee(header); fee != nil {
+					baseFee[firstMissing] = fee
+				}
+			}
+		}
 	}
 	if len(rewardPercentiles) != 0 {
 		reward = reward[:firstMissing]
