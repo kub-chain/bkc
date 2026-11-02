@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/params"
 )
@@ -306,5 +307,44 @@ func TestMinTip(t *testing.T) {
 		if (have == nil) != (tc.want == nil) || (have != nil && have.Cmp(tc.want) != 0) {
 			t.Errorf("test %d: have %v want %v", i, have, tc.want)
 		}
+	}
+}
+
+// paramsEngine is a clique engine whose StakeManager schedule holds params for
+// the next block; ok false stands for a read that failed.
+type paramsEngine struct {
+	consensus.Engine
+	params *consensus.EIP1559Params
+	ok     bool
+}
+
+func (e *paramsEngine) NextEIP1559Params(consensus.ChainHeaderReader, *types.Header) (*consensus.EIP1559Params, bool) {
+	return e.params, e.ok
+}
+
+// TestCalcNextBaseFee checks that the next base fee follows the parameters the
+// engine reads for the next block, so a floor raised by governance shows on the
+// block before it takes effect, and that it is CalcBaseFee when the engine
+// cannot read them.
+func TestCalcNextBaseFee(t *testing.T) {
+	gwei := func(n int64) *big.Int { return new(big.Int).Mul(big.NewInt(n), big.NewInt(params.GWei)) }
+	extra := make([]byte, 32+65)
+	gwei(30).FillBytes(extra[0:16])
+	binary.BigEndian.PutUint64(extra[16:24], 2000)
+	binary.BigEndian.PutUint64(extra[24:32], 100)
+
+	cfg := config()
+	cfg.Clique = &params.CliqueConfig{Period: 3, Epoch: 30000}
+	parent := &types.Header{Number: common.Big32, GasLimit: 20_000_000, BaseFee: gwei(30), Extra: extra}
+	raised := &consensus.EIP1559Params{ElasticityMultiplier: 2000, BaseFee: gwei(50), BaseFeeChangeDenominator: 100}
+
+	if have := CalcNextBaseFee(cfg, &paramsEngine{params: raised, ok: true}, nil, parent); have.Cmp(gwei(50)) != 0 {
+		t.Errorf("raised floor: have %v want %v", have, gwei(50))
+	}
+	if have, want := CalcNextBaseFee(cfg, &paramsEngine{ok: false}, nil, parent), CalcBaseFee(cfg, parent); have.Cmp(want) != 0 {
+		t.Errorf("failed read: have %v want CalcBaseFee %v", have, want)
+	}
+	if have, want := CalcNextBaseFee(cfg, nil, nil, parent), CalcBaseFee(cfg, parent); have.Cmp(want) != 0 {
+		t.Errorf("no engine: have %v want CalcBaseFee %v", have, want)
 	}
 }

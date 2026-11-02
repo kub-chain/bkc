@@ -787,6 +787,13 @@ func (b *Block) NextBaseFeePerGas(ctx context.Context) (*hexutil.Big, error) {
 		}
 	}
 	nextBaseFee := eip1559.CalcBaseFee(chaincfg, header)
+	// On clique the producer prices the next block with the KIP-1559 parameters
+	// it reads off StakeManager (see eip1559.CalcNextBaseFee).
+	if backend, ok := b.r.backend.(interface{ NextBaseFee(*types.Header) *big.Int }); ok {
+		if fee := backend.NextBaseFee(header); fee != nil {
+			nextBaseFee = fee
+		}
+	}
 	return (*hexutil.Big)(nextBaseFee), nil
 }
 

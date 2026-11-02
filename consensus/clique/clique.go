@@ -1348,11 +1348,23 @@ func (c *Clique) EIP1559Config(chain consensus.ChainHeaderReader, parent *types.
 // consensus.BaseFeeFloorReader; ok is false when the parameters could not be
 // read from the contract, rather than reporting the default.
 func (c *Clique) NextBaseFeeFloor(chain consensus.ChainHeaderReader, parent *types.Header) (*big.Int, bool) {
+	p, ok := c.NextEIP1559Params(chain, parent)
+	if !ok {
+		return nil, false
+	}
+	return p.BaseFee, true
+}
+
+// NextEIP1559Params returns the KIP-1559 parameters the child of parent is
+// priced with, as StakeManager's schedule has them at parent's state. It
+// implements consensus.EIP1559ParamsReader; ok is false when any of them could
+// not be read from the contract, rather than reporting the defaults.
+func (c *Clique) NextEIP1559Params(chain consensus.ChainHeaderReader, parent *types.Header) (*consensus.EIP1559Params, bool) {
 	p, complete, err := c.kip1559Params(chain, parent)
 	if err != nil || !complete {
 		return nil, false
 	}
-	return p.BaseFee, true
+	return p, true
 }
 
 // kip1559Params returns the KIP-1559 parameters of the child of parent, and

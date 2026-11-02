@@ -145,8 +145,15 @@ func (p *StateProcessor) Process(ctx context.Context, block *types.Block, stated
 	// system-tx receipts and accumulates their gas so ProcessResult totals match the
 	// block header (bloom, GasUsed).
 	totalGas := gp.Used()
+	userReceipts := len(receipts)
 	p.chain.Engine().Finalize(p.chain, header, statedb, block.Body(), &receipts, &totalGas)
 
+	// The system txs' logs (DistributeRewards, CommitSpan, Burned, ...) belong to
+	// the block like any other: the chain sends Logs to log subscribers, so
+	// without them eth_subscribe("logs") misses logs eth_getLogs returns.
+	for _, receipt := range receipts[userReceipts:] {
+		allLogs = append(allLogs, receipt.Logs...)
+	}
 	return &ProcessResult{
 		Receipts: receipts,
 		Requests: nil, // Clique has no beacon CL; EIP-6110/7002/7251 requests are never collected

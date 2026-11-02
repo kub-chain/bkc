@@ -17,6 +17,7 @@
 package core
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"errors"
 	"math"
@@ -701,5 +702,55 @@ func TestApplySystemTxTracerHooks(t *testing.T) {
 	}
 	if ended == nil || ended.GasUsed != receipt.GasUsed || ended.TxHash != tx.Hash() || receipt.GasUsed == 0 {
 		t.Fatalf("OnTxEnd receipt mismatch: have %+v, want gasUsed %d for %x", ended, receipt.GasUsed, tx.Hash())
+	}
+}
+
+// systemLogEngine stands in for clique's Finalize: it appends the receipt of a
+// system tx that emitted a log, as the engine does for distributeIncoming.
+type systemLogEngine struct {
+	consensus.Engine
+	log *types.Log
+}
+
+func (e *systemLogEngine) Finalize(chain consensus.ChainHeaderReader, header *types.Header, state vm.StateDB, body *types.Body, receipts *types.Receipts, usedGas *uint64) {
+	*receipts = append(*receipts, &types.Receipt{Status: types.ReceiptStatusSuccessful, Logs: []*types.Log{e.log}})
+}
+
+type systemLogChain struct {
+	*BlockChain
+	engine consensus.Engine
+}
+
+func (c *systemLogChain) Engine() consensus.Engine { return c.engine }
+
+// The logs of the system txs Finalize appends must be in ProcessResult.Logs:
+// the chain sends those to eth_subscribe("logs"), while eth_getLogs reads the
+// stored receipts, so a log missing here is one only eth_getLogs returns.
+func TestProcessIncludesSystemTxLogs(t *testing.T) {
+	var (
+		engine = ethash.NewFaker()
+		gspec  = &Genesis{Config: params.TestChainConfig}
+	)
+	_, blocks, _ := GenerateChainWithGenesis(gspec, engine, 1, func(int, *BlockGen) {})
+	chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), gspec, engine, nil)
+	if err != nil {
+		t.Fatalf("NewBlockChain: %v", err)
+	}
+	defer chain.Stop()
+	statedb, err := chain.StateAt(chain.Genesis().Header())
+	if err != nil {
+		t.Fatalf("StateAt: %v", err)
+	}
+	sysLog := &types.Log{Address: common.HexToAddress("0x000000000000000000000000000000000000F001")}
+	processor := NewStateProcessor(&systemLogChain{BlockChain: chain, engine: &systemLogEngine{Engine: engine, log: sysLog}})
+	res, err := processor.Process(context.Background(), blocks[0], statedb, vm.Config{})
+	if err != nil {
+		t.Fatalf("Process: %v", err)
+	}
+	if len(res.Receipts) != 1 {
+		t.Fatalf("receipts: have %d, want the system tx's", len(res.Receipts))
+	}
+	if len(res.Logs) != 1 || res.Logs[0] != sysLog {
+		t.Fatalf("logs: have %v, want the system tx's log", res.Logs)
 	}
 }

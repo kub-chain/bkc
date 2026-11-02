@@ -24,6 +24,7 @@ import (
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/consensus/misc"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/params"
@@ -158,6 +159,24 @@ func VerifyEIP1559HeaderWithParams(config *params.ChainConfig, eip1559 EIP1559Co
 // callers that have read them use CalcBaseFeeWithParams.
 func CalcBaseFee(config *params.ChainConfig, parent *types.Header) *big.Int {
 	return CalcBaseFeeWithParams(config, HeaderParams(config, parent), parent)
+}
+
+// CalcNextBaseFee calculates the basefee of the child of parent the way its
+// producer does: on clique after London, with the KIP-1559 parameters engine
+// reads off StakeManager at parent's state (consensus.EIP1559ParamsReader). On
+// the block after a governance change those differ from the ones in parent's
+// vanity that CalcBaseFee uses. When engine cannot read them it is CalcBaseFee.
+func CalcNextBaseFee(config *params.ChainConfig, engine consensus.Engine, chain consensus.ChainHeaderReader, parent *types.Header) *big.Int {
+	if reader, ok := engine.(consensus.EIP1559ParamsReader); ok && config.Clique != nil {
+		if p, ok := reader.NextEIP1559Params(chain, parent); ok {
+			return CalcBaseFeeWithParams(config, EIP1559Config{
+				ElasticityMultiplier:     p.ElasticityMultiplier,
+				BaseFee:                  p.BaseFee,
+				BaseFeeChangeDenominator: p.BaseFeeChangeDenominator,
+			}, parent)
+		}
+	}
+	return CalcBaseFee(config, parent)
 }
 
 // CalcBaseFeeWithParams calculates the basefee of the child of parent, priced

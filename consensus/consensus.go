@@ -165,3 +165,11 @@ type EIP1559Config interface {
 type BaseFeeFloorReader interface {
 	NextBaseFeeFloor(chain ChainHeaderReader, parent *types.Header) (floor *big.Int, ok bool)
 }
+
+// EIP1559ParamsReader is BaseFeeFloorReader for all the KIP-1559 parameters:
+// NextEIP1559Params returns the ones the child of parent is priced with; ok is
+// false when they cannot all be read, and the caller has to fall back on what it
+// knows.
+type EIP1559ParamsReader interface {
+	NextEIP1559Params(chain ChainHeaderReader, parent *types.Header) (params *EIP1559Params, ok bool)
+}
