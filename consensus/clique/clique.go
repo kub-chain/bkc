@@ -170,6 +170,10 @@ var (
 	// errUnauthorizedSigner is returned if a header is signed by a non-authorized entity.
 	errUnauthorizedSigner = errors.New("unauthorized signer")
 
+	// errCoinbaseNotSigner is returned if a Zurich PoSA header names an account
+	// other than its signer as the coinbase.
+	errCoinbaseNotSigner = errors.New("coinbase is not the signer")
+
 	// errRecentlySigned is returned if a header is signed by an authorized entity
 	// that already signed a header recently, thus is temporarily not allowed to.
 	errRecentlySigned = errors.New("recently signed")
@@ -782,7 +786,15 @@ func (c *Clique) verifySealPoS(snap *Snapshot, header *types.Header, parents []*
 	if isNoturnDifficulty(header.Difficulty) && signer != snap.SystemContracts.OfficialNode && signer != snap.SystemContracts.SuperNode {
 		return errInvalidDifficulty
 	}
-	if !isInturnDifficulty(header.Difficulty) && header.Coinbase != snap.SystemContracts.OfficialNode && header.Coinbase != snap.SystemContracts.SuperNode {
+	// From Zurich the coinbase is the signer. The block's fees are paid out from
+	// the coinbase by the distributeReward system transaction, so the sealer must
+	// not be able to name another account there. Before Zurich only out-of-turn
+	// blocks had their coinbase checked.
+	if c.config.IsZurich(header.Number) {
+		if header.Coinbase != signer {
+			return errCoinbaseNotSigner
+		}
+	} else if !isInturnDifficulty(header.Difficulty) && header.Coinbase != snap.SystemContracts.OfficialNode && header.Coinbase != snap.SystemContracts.SuperNode {
 		return errUnauthorizedSigner
 	}
 	// Ensure that the difficulty corresponds to the turn-ness of the signer
