@@ -99,7 +99,11 @@ type Engine interface {
 	//
 	// Note: The state database might be updated to reflect any consensus rules
 	// that happen at finalization (e.g. block rewards).
-	Finalize(chain ChainHeaderReader, header *types.Header, state vm.StateDB, body *types.Body, receipts *types.Receipts, usedGas *uint64)
+	//
+	// An error means the block is invalid: an engine whose finalization runs
+	// transactions the block has to carry (clique's system transactions) rejects
+	// a block that leaves one out or carries one it does not owe.
+	Finalize(chain ChainHeaderReader, header *types.Header, state vm.StateDB, body *types.Body, receipts *types.Receipts, usedGas *uint64) error
 
 	// FinalizeAndAssemble runs any post-transaction state modifications (e.g. block
 	// rewards or process withdrawals) and assembles the final block.
@@ -172,4 +176,17 @@ type BaseFeeFloorReader interface {
 // knows.
 type EIP1559ParamsReader interface {
 	NextEIP1559Params(chain ChainHeaderReader, parent *types.Header) (params *EIP1559Params, ok bool)
+}
+
+// StateHeaderVerifier is implemented by consensus engines whose headers carry
+// fields taken from state, such as a validator set or governed EIP-1559
+// parameters. Those can only be checked once the parent has been executed,
+// which header verification cannot rely on: it runs ahead of execution on
+// batched imports and with no state at all on header-only sync. The block
+// validator calls this after the parent is in the chain.
+type StateHeaderVerifier interface {
+	// VerifyHeaderState checks the header's state-derived fields against the
+	// state at the parent. It errors if that cannot be read, rather than
+	// accepting the header's own claim.
+	VerifyHeaderState(chain ChainHeaderReader, header *types.Header) error
 }

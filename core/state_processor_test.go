@@ -712,8 +712,9 @@ type systemLogEngine struct {
 	log *types.Log
 }
 
-func (e *systemLogEngine) Finalize(chain consensus.ChainHeaderReader, header *types.Header, state vm.StateDB, body *types.Body, receipts *types.Receipts, usedGas *uint64) {
+func (e *systemLogEngine) Finalize(chain consensus.ChainHeaderReader, header *types.Header, state vm.StateDB, body *types.Body, receipts *types.Receipts, usedGas *uint64) error {
 	*receipts = append(*receipts, &types.Receipt{Status: types.ReceiptStatusSuccessful, Logs: []*types.Log{e.log}})
+	return nil
 }
 
 type systemLogChain struct {

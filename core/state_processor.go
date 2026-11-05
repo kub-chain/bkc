@@ -146,7 +146,9 @@ func (p *StateProcessor) Process(ctx context.Context, block *types.Block, stated
 	// block header (bloom, GasUsed).
 	totalGas := gp.Used()
 	userReceipts := len(receipts)
-	p.chain.Engine().Finalize(p.chain, header, statedb, block.Body(), &receipts, &totalGas)
+	if err := p.chain.Engine().Finalize(p.chain, header, statedb, block.Body(), &receipts, &totalGas); err != nil {
+		return nil, err
+	}
 
 	// The system txs' logs (DistributeRewards, CommitSpan, Burned, ...) belong to
 	// the block like any other: the chain sends Logs to log subscribers, so

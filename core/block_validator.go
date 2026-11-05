@@ -121,6 +121,14 @@ func (v *BlockValidator) ValidateBody(block *types.Block) error {
 		}
 		return consensus.ErrPrunedAncestor
 	}
+	// Header fields an engine takes from state can only be checked now, with the
+	// parent executed; header verification ran too early for that (see
+	// consensus.StateHeaderVerifier).
+	if verifier, ok := v.bc.engine.(consensus.StateHeaderVerifier); ok {
+		if err := verifier.VerifyHeaderState(v.bc, header); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

@@ -346,10 +346,9 @@ func (beacon *Beacon) Prepare(chain consensus.ChainHeaderReader, header *types.H
 }
 
 // Finalize implements consensus.Engine and processes withdrawals on top.
-func (beacon *Beacon) Finalize(chain consensus.ChainHeaderReader, header *types.Header, state vm.StateDB, body *types.Body, receipts *types.Receipts, usedGas *uint64) {
+func (beacon *Beacon) Finalize(chain consensus.ChainHeaderReader, header *types.Header, state vm.StateDB, body *types.Body, receipts *types.Receipts, usedGas *uint64) error {
 	if !beacon.IsPoSHeader(header) {
-		beacon.ethone.Finalize(chain, header, state, body, receipts, usedGas)
-		return
+		return beacon.ethone.Finalize(chain, header, state, body, receipts, usedGas)
 	}
 	// Withdrawals processing.
 	for _, w := range body.Withdrawals {
@@ -359,6 +358,7 @@ func (beacon *Beacon) Finalize(chain consensus.ChainHeaderReader, header *types.
 		state.AddBalance(w.Address, amount, tracing.BalanceIncreaseWithdrawal)
 	}
 	// No block reward which is issued by consensus layer instead.
+	return nil
 }
 
 // FinalizeAndAssemble implements consensus.Engine, setting the final state and
@@ -391,7 +391,10 @@ func (beacon *Beacon) FinalizeAndAssemble(ctx context.Context, chain consensus.C
 	}
 	// Finalize and assemble the block.
 	_, _, finalizeSpanEnd := telemetry.StartSpan(ctx, "consensus.beacon.Finalize")
-	beacon.Finalize(chain, header, state, body, nil, nil)
+	if err := beacon.Finalize(chain, header, state, body, nil, nil); err != nil {
+		finalizeSpanEnd(&err)
+		return nil, nil, err
+	}
 	finalizeSpanEnd(nil)
 
 	// Assign the final state root to header.
@@ -468,7 +471,6 @@ func (beacon *Beacon) SetThreads(threads int) {
 	}
 }
 
-
 // IsSystemTransaction implements consensus.PoSA by delegating to the inner
 // engine when it supports the PoSA interface (e.g. Clique in Chaophraya mode).
 func (beacon *Beacon) IsSystemTransaction(tx *types.Transaction, header *types.Header, chain consensus.ChainHeaderReader) (bool, error) {
@@ -499,4 +501,3 @@ func IsTTDReached(chain consensus.ChainHeaderReader, parentHash common.Hash, num
 	}
 	return td.Cmp(chain.Config().TerminalTotalDifficulty) >= 0, nil
 }
-

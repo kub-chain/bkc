@@ -263,17 +263,10 @@ func (s *Snapshot) apply(chainConfig *params.ChainConfig, headers []*types.Heade
 		}
 
 		if s.config.IsBasel(header.Number) && header.Number.Cmp(new(big.Int).Add(s.config.BaselBlock.Block, big.NewInt(1))) == 0 {
-			posBytes := header.Extra[extraVanity : len(header.Extra)-extraSeal]
-			if len(posBytes) < contractBytesLength {
-				log.Error("posBytes error", "bytes", posBytes)
-			}
-			addressBytes := posBytes[len(posBytes)-contractBytesLength:]
-			contracts, err := ParseAddressBytes(addressBytes)
-			if err != nil {
-				log.Error("posBytes error", "posBytes", posBytes, "addressBytes", addressBytes)
-			}
+			// The super node Basel registered; verifyCascadingFields checked the
+			// header names it.
 			snap.SystemContracts.OfficialNode = common.Address{}
-			snap.SystemContracts.SuperNode = *contracts[2]
+			snap.SystemContracts.SuperNode = s.config.BaselBlock.SuperNode
 		}
 
 		if s.config.IsChaophraya(header.Number) && (s.config.IsBasel(header.Number) && header.Number.Cmp(s.config.BaselBlock.Block) == 0) {
@@ -292,7 +285,8 @@ func (s *Snapshot) apply(chainConfig *params.ChainConfig, headers []*types.Heade
 		if isNextBlockPoS(chainConfig, header.Number) && number > 0 && needToUpdateValidatorList(chainConfig, header.Number) {
 			validatorBytes, contracts, err := parseSpanExtra(s.config, header.Number.Uint64(), header.Extra)
 			if err != nil {
-				log.Error("failed to parse span boundary extra data", "number", number, "err", err)
+				// Keeping the old set here would freeze validator rotation.
+				return nil, fmt.Errorf("span block %d: %w", number, err)
 			} else {
 				newValArr, err := utils.ParseValidatorsAndPower(validatorBytes)
 				if err != nil {

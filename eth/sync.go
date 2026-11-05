@@ -18,10 +18,12 @@ package eth
 
 import (
 	"errors"
+	"fmt"
 	"math/big"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/txpool"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -205,7 +207,19 @@ func (cs *chainSyncer) startSync() {
 	// and the only way to learn an eth/66 peer's head number).
 	header, err := fetchHeadHeader(best, bestHash)
 	if err != nil {
-		log.Debug("Chain syncer: head header fetch failed", "peer", best.ID(), "err", err)
+		// A peer that cannot serve the head it announced is no sync target, and
+		// left connected it would be picked again on every wakeup.
+		log.Debug("Chain syncer: head header fetch failed, dropping peer", "peer", best.ID(), "err", err)
+		h.removePeer(best.ID())
+		return
+	}
+	if err := cs.checkHead(header, bestTd); err != nil {
+		// A head just ahead of our clock is no lie; try again on the next wakeup.
+		if errors.Is(err, consensus.ErrFutureBlock) {
+			return
+		}
+		log.Debug("Chain syncer: implausible head, dropping peer", "peer", best.ID(), "number", header.Number, "td", bestTd, "err", err)
+		h.removePeer(best.ID())
 		return
 	}
 	log.Info("Initiating chain sync", "peer", best.ID(), "to", header.Number, "td", bestTd)
@@ -214,6 +228,33 @@ func (cs *chainSyncer) startSync() {
 		return
 	}
 	cs.skeletonStarted = true
+}
+
+// checkHead reports whether td is a total difficulty the announced head can
+// have. The heaviest claim picks the sync target and nothing else checks it, so
+// a peer announcing a weight no chain can reach would be retargeted to on every
+// wakeup and keep the node from ever syncing.
+func (cs *chainSyncer) checkHead(header *types.Header, td *big.Int) error {
+	chain := cs.handler.chain
+	number := header.Number.Uint64()
+
+	// With the parent known, the weight is exact and the header can be verified.
+	if number > 0 {
+		if parentTd := chain.GetTd(header.ParentHash, number-1); parentTd != nil {
+			if want := new(big.Int).Add(parentTd, header.Difficulty); td.Cmp(want) != 0 {
+				return fmt.Errorf("td %v, want %v", td, want)
+			}
+			return chain.Engine().VerifyHeader(chain, header)
+		}
+	}
+	// Otherwise bound it: a clique block weighs at most 2 (in turn), so a chain
+	// of number blocks weighs at most that much over genesis, wherever it forks.
+	limit := new(big.Int).SetUint64(2 * number)
+	limit.Add(limit, chain.Genesis().Difficulty())
+	if td.Cmp(limit) > 0 {
+		return fmt.Errorf("td %v above %v, the most block %d can weigh", td, limit, number)
+	}
+	return nil
 }
 
 // feedSkeletonHead keeps the beacon skeleton head tracking the network tip

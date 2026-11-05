@@ -182,6 +182,14 @@ var (
 
 	// errInvalidSpan is returned when the committed span is invalid.
 	errInvalidSpan = errors.New("invalid span")
+
+	// errUnexpectedSystemTx is returned if a block carries a system transaction
+	// that none of the block's system calls consumed.
+	errUnexpectedSystemTx = errors.New("unexpected system transaction")
+
+	// errMismatchingEIP1559Params is returned if a block's vanity carries KIP-1559
+	// parameters other than the ones StakeManager has at its parent.
+	errMismatchingEIP1559Params = errors.New("mismatching KIP-1559 parameters in extra-data")
 )
 
 // ecrecover extracts the Ethereum account address from a signed header.
@@ -406,12 +414,19 @@ func (c *Clique) verifyHeader(chain consensus.ChainHeaderReader, header *types.H
 		}
 	}
 	if c.config.IsBasel(header.Number) && header.Number.Cmp(new(big.Int).Add(c.config.BaselBlock.Block, common.Big1)) == 0 {
+		// Exactly the contract addresses, unless also a span boundary.
+		if !checkpoint && signersBytes != contractBytesLength {
+			return errInvalidCheckpointSigners
+		}
 		checkpoint = true
 	}
 	if !checkpoint && signersBytes != 0 {
 		return errExtraSigners
 	}
-	if checkpoint && signersBytes%signerBytesLength != 0 {
+	// A span boundary must carry at least the contract addresses. Without this
+	// check a short body leaves signersBytes negative, and Go's -40%40 == 0
+	// would let it pass the modulo check below.
+	if checkpoint && (signersBytes < 0 || signersBytes%signerBytesLength != 0) {
 		return errInvalidCheckpointSigners
 	}
 	// Ensure that the block doesn't contain any uncles which are meaningless in PoA
@@ -541,6 +556,14 @@ func (c *Clique) verifyCascadingFields(chain consensus.ChainHeaderReader, header
 		eip1559Cfg := eip1559.HeaderParams(chain.Config(), header)
 		if err := eip1559.VerifyEIP1559HeaderWithParams(chain.Config(), eip1559Cfg, parent, header); err != nil {
 			return err
+		}
+	}
+	// The block after Basel names the super node the snapshot adopts: it has to
+	// be the one Basel registered, next to the parent's contract addresses.
+	if c.config.IsBasel(header.Number) && header.Number.Cmp(new(big.Int).Add(c.config.BaselBlock.Block, common.Big1)) == 0 && !isSpanBoundary(chain.Config(), header.Number) {
+		want := append(append(snap.SystemContracts.StakeManager.Bytes(), snap.SystemContracts.SlashManager.Bytes()...), c.config.BaselBlock.SuperNode.Bytes()...)
+		if !bytes.Equal(header.Extra[extraVanity:len(header.Extra)-extraSeal], want) {
+			return errInvalidCheckpointSigners
 		}
 	}
 	// Pre-Chaophraya: If the block is a checkpoint block, verify the signer list
@@ -740,16 +763,12 @@ func (c *Clique) verifySealPoS(snap *Snapshot, header *types.Header, parents []*
 	if err != nil {
 		return err
 	}
+	// Work on a copy: snap is the parent's cached snapshot.
 	if c.config.IsBasel(header.Number) && header.Number.Cmp(new(big.Int).Add(c.config.BaselBlock.Block, common.Big1)) == 0 {
-		posBytes := header.Extra[extraVanity : len(header.Extra)-extraSeal]
-		if len(posBytes) >= contractBytesLength {
-			addressBytes := posBytes[len(posBytes)-contractBytesLength:]
-			contracts, err := ParseAddressBytes(addressBytes)
-			if err == nil && len(contracts) >= 3 {
-				snap.SystemContracts.OfficialNode = common.Address{}
-				snap.SystemContracts.SuperNode = *contracts[2]
-			}
-		}
+		cpy := *snap
+		cpy.SystemContracts.OfficialNode = common.Address{}
+		cpy.SystemContracts.SuperNode = c.config.BaselBlock.SuperNode
+		snap = &cpy
 	}
 	if _, ok := snap.Signers[signer]; !ok &&
 		signer != snap.SystemContracts.OfficialNode &&
@@ -851,17 +870,11 @@ func (c *Clique) Prepare(chain consensus.ChainHeaderReader, header *types.Header
 		if parent == nil {
 			return consensus.ErrUnknownAncestor
 		}
-		p, err := c.EIP1559Config(chain, parent)
+		vanity, err := c.eip1559Vanity(chain, parent)
 		if err != nil {
 			return err
 		}
-		if p.BaseFee.BitLen() > 128 {
-			return fmt.Errorf("kip1559: base fee floor %v does not fit the vanity", p.BaseFee)
-		}
-		clear(header.Extra)
-		p.BaseFee.FillBytes(header.Extra[0:16])
-		binary.BigEndian.PutUint64(header.Extra[16:24], p.ElasticityMultiplier)
-		binary.BigEndian.PutUint64(header.Extra[24:32], p.BaseFeeChangeDenominator)
+		copy(header.Extra, vanity)
 	}
 
 	// On epoch boundaries (pre-Chaophraya), embed the signer list.
@@ -872,30 +885,13 @@ func (c *Clique) Prepare(chain consensus.ChainHeaderReader, header *types.Header
 	}
 
 	// At PoSA span boundaries, embed the validator list + contract addresses.
-	if isNextBlockPoS(chain.Config(), header.Number) && needToUpdateValidatorList(chain.Config(), header.Number) {
-		var newValidators []*ctypes.Validator
-		var systemContracts *ctypes.SystemContracts
-		if c.config.IsBasel(header.Number) {
-			newValidators, systemContracts, err = c.contractClient.GetCurrentValidatorsWithSuperNode(header.ParentHash, new(big.Int).SetUint64(number+1))
-		} else {
-			newValidators, systemContracts, err = c.contractClient.GetCurrentValidators(header.ParentHash, new(big.Int).SetUint64(number+1))
-		}
+	if isSpanBoundary(chain.Config(), header.Number) {
+		spanBytes, err := c.spanExtra(header)
 		if err != nil {
 			log.Error("GetCurrentValidators", "err", err.Error())
 			return errors.New("unknown validators")
 		}
-		for _, validator := range newValidators {
-			header.Extra = append(header.Extra, validator.HeaderBytes()...)
-		}
-		if c.config.IsBasel(header.Number) {
-			header.Extra = append(header.Extra, systemContracts.StakeManager.Bytes()...)
-			header.Extra = append(header.Extra, systemContracts.SlashManager.Bytes()...)
-			header.Extra = append(header.Extra, systemContracts.SuperNode.Bytes()...)
-		} else {
-			header.Extra = append(header.Extra, systemContracts.StakeManager.Bytes()...)
-			header.Extra = append(header.Extra, systemContracts.SlashManager.Bytes()...)
-			header.Extra = append(header.Extra, systemContracts.OfficialNode.Bytes()...)
-		}
+		header.Extra = append(header.Extra, spanBytes...)
 	}
 
 	// Ensure the timestamp has the correct delay
@@ -1009,30 +1005,40 @@ func (c *Clique) isPreviousBlockSlashed(chain consensus.ChainHeaderReader, snap 
 // processor. receipts and usedGas are in/out: the caller passes user-tx totals
 // and this method appends system-tx receipts and accumulates their gas so the
 // caller can build a correct ProcessResult.
-// Both pointers may be nil when called from FinalizeAndAssemble (mining path),
-// in which case gas and receipt tracking are skipped.
-func (c *Clique) Finalize(chain consensus.ChainHeaderReader, header *types.Header, st vm.StateDB, body *types.Body, receipts *types.Receipts, usedGas *uint64) {
+//
+// Every system transaction the block owes has to be in its body, and every
+// system transaction in its body has to be owed: either way round the block is
+// invalid. A missing one would otherwise be passed over -- the proposer could
+// leave out distributeIncoming after the fee pot has already been moved to the
+// coinbase, and keep the delegators' share and the burn.
+func (c *Clique) Finalize(chain consensus.ChainHeaderReader, header *types.Header, st vm.StateDB, body *types.Body, receipts *types.Receipts, usedGas *uint64) error {
 	if !chain.Config().IsChaophraya(header.Number) || c.contractClient == nil {
-		return
+		return nil
 	}
 
 	validatorContract := c.getValidatorContract(header)
 	c.contractClient.SetBKCValidatorAddress(validatorContract)
 	snap, err := c.snapshot(chain, header.Number.Uint64()-1, header.ParentHash, nil)
 	if err != nil {
-		log.Error("Finalize: failed to get snapshot", "err", err)
-		return
+		return fmt.Errorf("finalize: snapshot: %w", err)
+	}
+
+	// The same view of the parent's snapshot FinalizeAndAssemble had.
+	if c.config.IsBasel(header.Number) && header.Number.Cmp(new(big.Int).Add(c.config.BaselBlock.Block, big.NewInt(1))) == 0 {
+		cpy := *snap
+		cpy.SystemContracts.OfficialNode = common.Address{}
+		cpy.SystemContracts.SuperNode = c.config.BaselBlock.SuperNode
+		snap = &cpy
 	}
 
 	statedb, ok := st.(*state.StateDB)
 	if !ok {
-		log.Error("Finalize: state is not a *state.StateDB", "type", fmt.Sprintf("%T", st))
+		return fmt.Errorf("finalize: state is %T, not *state.StateDB", st)
 	}
 
 	if c.config.IsLausanne(header.Number) && header.Number.Cmp(c.config.LausanneBlock) == 0 {
-		err := c.applyLausanneHardfork(header, statedb, snap.SystemContracts.StakeManager, snap.SystemContracts.SlashManager)
-		if err != nil {
-			return
+		if err := c.applyLausanneHardfork(header, statedb, snap.SystemContracts.StakeManager, snap.SystemContracts.SlashManager); err != nil {
+			return fmt.Errorf("finalize: lausanne hard fork: %w", err)
 		}
 	}
 
@@ -1044,23 +1050,18 @@ func (c *Clique) Finalize(chain consensus.ChainHeaderReader, header *types.Heade
 
 	parent := chain.GetHeader(header.ParentHash, header.Number.Uint64()-1)
 	if parent == nil {
-		log.Error("Finalize: parent not found", "number", header.Number)
-		return
+		return consensus.ErrUnknownAncestor
 	}
 	upgradeCtx, err := c.londonUpgradeContext(chain, header, parent, snap)
 	if err != nil {
-		// Finalize cannot report an error through the consensus.Engine interface,
-		// so the block will fail later as a state-root mismatch. Name the real
-		// cause here, because that mismatch says nothing about it.
-		log.Error("Finalize: londonUpgradeContext failed", "number", header.Number, "err", err)
-		return
+		return fmt.Errorf("finalize: %w", err)
 	}
 	systemcontracts.ApplyUpgrades(c.config, header.Number, parent.Time, header.Time, statedb, false, upgradeCtx)
 
 	txs := make([]*types.Transaction, 0)
 	var sysReceipts []*types.Receipt
 
-	// Collect system txs that were skipped by Process (nil when mining).
+	// Collect system txs that were skipped by Process.
 	systemTxs := make([]*types.Transaction, 0, len(body.Transactions))
 	for _, tx := range body.Transactions {
 		if isSystem, _ := c.IsSystemTransaction(tx, header, chain); isSystem {
@@ -1079,26 +1080,22 @@ func (c *Clique) Finalize(chain consensus.ChainHeaderReader, header *types.Heade
 	if c.config.IsBasel(header.Number) && header.Number.Cmp(c.config.BaselBlock.Block) == 0 {
 		validatorId, superNodeAddress, err := c.applyBaselHardfork(header, statedb, snap.SystemContracts.StakeManager, snap.SystemContracts.SlashManager)
 		if err != nil {
-			log.Error("Finalize: applyBaselHardfork failed", "err", err)
-			return
+			return fmt.Errorf("finalize: basel hard fork: %w", err)
 		}
 		if err := c.initialSuperNode(validatorId, superNodeAddress, statedb, header, cx, &txs, &sysReceipts, &systemTxs, gasPtr, false, snap); err != nil {
-			log.Error("Finalize: initialSuperNode failed", "err", err)
-			return
+			return fmt.Errorf("finalize: initialSuperNode: %w", err)
 		}
 	}
 
 	if c.config.IsOnLondon(header.Number, parent.Time, header.Time) {
 		if err := c.initializeLondonContract(statedb, header, cx, &txs, &sysReceipts, &systemTxs, gasPtr, false, snap); err != nil {
-			log.Error("Finalize: initializeLondonContract failed", "err", err)
-			return
+			return fmt.Errorf("finalize: initializeLondonContract: %w", err)
 		}
 	}
 
 	if isSpanCommitmentBlock(chain.Config(), header.Number) {
 		if err := c.commitSpan(c.val, statedb, header, cx, &txs, &sysReceipts, &systemTxs, gasPtr, false); err != nil {
-			log.Error("Finalize: commitSpan failed", "err", err)
-			return
+			return fmt.Errorf("%w: %w", errInvalidSpan, err)
 		}
 	}
 
@@ -1106,19 +1103,25 @@ func (c *Clique) Finalize(chain consensus.ChainHeaderReader, header *types.Heade
 	if !isInturnDifficulty(header.Difficulty) && (blockSigner == snap.SystemContracts.OfficialNode || blockSigner == snap.SystemContracts.SuperNode) {
 		inturnSigner := snap.getInturnSigner(header.Number.Uint64())
 		if err := c.slash(inturnSigner, chain, statedb, header, cx, &txs, &sysReceipts, &systemTxs, gasPtr, false, snap); err != nil {
-			log.Error("Finalize: slash failed", "err", err)
-			return
+			return fmt.Errorf("finalize: slash: %w", err)
 		}
 	}
 
 	if err := c.distributeIncoming(header.Coinbase, statedb, header, cx, &txs, &sysReceipts, &systemTxs, gasPtr, false, snap); err != nil {
-		log.Error("Finalize: distributeIncoming failed", "err", err)
-		return
+		return fmt.Errorf("finalize: distributeIncoming: %w", err)
+	}
+
+	// Each system tx above consumed its own from the front of systemTxs. One
+	// left over is one the block was not owed, and it would sit in the body
+	// with no receipt.
+	if len(systemTxs) > 0 {
+		return fmt.Errorf("%w: %d left over, first %v", errUnexpectedSystemTx, len(systemTxs), systemTxs[0].Hash())
 	}
 
 	if receipts != nil {
 		*receipts = append(*receipts, sysReceipts...)
 	}
+	return nil
 }
 
 // FinalizeAndAssemble implements consensus.Engine, ensuring no uncles are set,
@@ -1187,17 +1190,10 @@ func (c *Clique) FinalizeAndAssemble(ctx context.Context, chain consensus.ChainH
 		}
 
 		if c.config.IsBasel(header.Number) && header.Number.Cmp(new(big.Int).Add(c.config.BaselBlock.Block, big.NewInt(1))) == 0 {
-			posBytes := header.Extra[extraVanity : len(header.Extra)-extraSeal]
-			if len(posBytes) < contractBytesLength {
-				log.Error("posBytes error", "bytes", posBytes)
-			}
-			addressBytes := posBytes[len(posBytes)-contractBytesLength:]
-			contracts, err := ParseAddressBytes(addressBytes)
-			if err != nil {
-				log.Error("posBytes error", "posBytes", posBytes, "addressBytes", addressBytes)
-			}
-			snap.SystemContracts.OfficialNode = common.Address{}
-			snap.SystemContracts.SuperNode = *contracts[2]
+			cpy := *snap
+			cpy.SystemContracts.OfficialNode = common.Address{}
+			cpy.SystemContracts.SuperNode = c.config.BaselBlock.SuperNode
+			snap = &cpy
 		}
 
 		if c.config.IsOnLondon(header.Number, parent.Time, header.Time) {
@@ -1366,6 +1362,63 @@ func (c *Clique) initialSuperNode(validatorId uint64, superNodeAddress common.Ad
 func (c *Clique) EIP1559Config(chain consensus.ChainHeaderReader, parent *types.Header) (*consensus.EIP1559Params, error) {
 	p, _, err := c.kip1559Params(chain, parent)
 	return p, err
+}
+
+// eip1559Vanity returns the extra-data vanity of the child of parent from
+// London on: the KIP-1559 parameters StakeManager has at parent's state, base
+// fee floor [0:16], elasticity multiplier [16:24] and base fee change
+// denominator [24:32]. Prepare writes it and verifyEIP1559Vanity checks it, so
+// a block the engine builds is a block the engine imports.
+func (c *Clique) eip1559Vanity(chain consensus.ChainHeaderReader, parent *types.Header) ([]byte, error) {
+	p, err := c.EIP1559Config(chain, parent)
+	if err != nil {
+		return nil, err
+	}
+	if p.BaseFee.BitLen() > 128 {
+		return nil, fmt.Errorf("kip1559: base fee floor %v does not fit the vanity", p.BaseFee)
+	}
+	vanity := make([]byte, extraVanity)
+	p.BaseFee.FillBytes(vanity[0:16])
+	binary.BigEndian.PutUint64(vanity[16:24], p.ElasticityMultiplier)
+	binary.BigEndian.PutUint64(vanity[24:32], p.BaseFeeChangeDenominator)
+	return vanity, nil
+}
+
+// VerifyHeaderState implements consensus.StateHeaderVerifier: the KIP-1559
+// parameters in the vanity of every London header, and the validator set and
+// system-contract addresses in the body of a span-boundary header, have to be
+// the ones in state at the parent.
+func (c *Clique) VerifyHeaderState(chain consensus.ChainHeaderReader, header *types.Header) error {
+	if err := c.verifyEIP1559Vanity(chain, header); err != nil {
+		return err
+	}
+	return c.verifySpanExtra(chain, header)
+}
+
+// verifyEIP1559Vanity checks the KIP-1559 parameters in the vanity. From London
+// on, header verification prices a block with the KIP-1559 parameters in its own
+// vanity, and the next block starts from the floor in it. This checks those are
+// the ones StakeManager has at the parent, so a proposer cannot set its own base
+// fee. Like Prepare, a parameter the contract does not provide takes its default.
+func (c *Clique) verifyEIP1559Vanity(chain consensus.ChainHeaderReader, header *types.Header) error {
+	if !chain.Config().IsLondon(header.Number) || c.contractClient == nil {
+		return nil
+	}
+	if len(header.Extra) < extraVanity {
+		return errMissingVanity
+	}
+	parent := chain.GetHeader(header.ParentHash, header.Number.Uint64()-1)
+	if parent == nil {
+		return consensus.ErrUnknownAncestor
+	}
+	want, err := c.eip1559Vanity(chain, parent)
+	if err != nil {
+		return fmt.Errorf("block %d: KIP-1559 parameters unreadable at parent %x: %w", header.Number, header.ParentHash, err)
+	}
+	if have := header.Extra[:extraVanity]; !bytes.Equal(have, want) {
+		return fmt.Errorf("%w: block %d has %x, want %x", errMismatchingEIP1559Params, header.Number, have, want)
+	}
+	return nil
 }
 
 // NextBaseFeeFloor returns the base fee floor the child of parent is priced
@@ -1936,15 +1989,10 @@ func (c *Clique) IsInturn(chain consensus.ChainHeaderReader, header *types.Heade
 	}
 	if chain.Config().IsChaophraya(header.Number) {
 		if c.config.IsBasel(header.Number) && header.Number.Cmp(new(big.Int).Add(c.config.BaselBlock.Block, common.Big1)) == 0 {
-			posBytes := header.Extra[extraVanity : len(header.Extra)-extraSeal]
-			if len(posBytes) >= contractBytesLength {
-				addressBytes := posBytes[len(posBytes)-contractBytesLength:]
-				contracts, err := ParseAddressBytes(addressBytes)
-				if err == nil && len(contracts) >= 3 {
-					snap.SystemContracts.OfficialNode = common.Address{}
-					snap.SystemContracts.SuperNode = *contracts[2]
-				}
-			}
+			cpy := *snap
+			cpy.SystemContracts.OfficialNode = common.Address{}
+			cpy.SystemContracts.SuperNode = c.config.BaselBlock.SuperNode
+			snap = &cpy
 		}
 		c.lock.RLock()
 		val := c.val
@@ -2032,6 +2080,73 @@ func createWeightedRanges(weights []uint64) ([]uint64, uint64) {
 // isOnEpochStart returns true when number is an epoch-start block.
 func isOnEpochStart(config *params.ChainConfig, number *big.Int) bool {
 	return number.Uint64()%config.Clique.Epoch == 0
+}
+
+// isSpanBoundary returns true when the block at number carries the validator
+// set and system-contract addresses of the span that starts at number+1.
+func isSpanBoundary(config *params.ChainConfig, number *big.Int) bool {
+	return isNextBlockPoS(config, number) && needToUpdateValidatorList(config, number)
+}
+
+// spanExtra returns the bytes a span-boundary header carries between the vanity
+// and the seal: the validator set of the next span followed by the stake
+// manager, slash manager and official-node (super-node from Basel) addresses,
+// as the validator-set contract holds them at the header's parent. Prepare
+// writes these bytes and verifySpanExtra checks them, so both read the contract
+// at the same block.
+func (c *Clique) spanExtra(header *types.Header) ([]byte, error) {
+	var (
+		next            = new(big.Int).Add(header.Number, common.Big1)
+		newValidators   []*ctypes.Validator
+		systemContracts *ctypes.SystemContracts
+		err             error
+	)
+	// The client reads the validator-set contract in force at the header; on
+	// a node that has only verified so far nothing has told it which one.
+	c.contractClient.SetBKCValidatorAddress(c.getValidatorContract(header))
+	if c.config.IsBasel(header.Number) {
+		newValidators, systemContracts, err = c.contractClient.GetCurrentValidatorsWithSuperNode(header.ParentHash, next)
+	} else {
+		newValidators, systemContracts, err = c.contractClient.GetCurrentValidators(header.ParentHash, next)
+	}
+	if err != nil {
+		return nil, err
+	}
+	extra := make([]byte, 0, len(newValidators)*validatorBytesLength+contractBytesLength)
+	for _, validator := range newValidators {
+		extra = append(extra, validator.HeaderBytes()...)
+	}
+	extra = append(extra, systemContracts.StakeManager.Bytes()...)
+	extra = append(extra, systemContracts.SlashManager.Bytes()...)
+	if c.config.IsBasel(header.Number) {
+		extra = append(extra, systemContracts.SuperNode.Bytes()...)
+	} else {
+		extra = append(extra, systemContracts.OfficialNode.Bytes()...)
+	}
+	return extra, nil
+}
+
+// verifySpanExtra checks, on a span-boundary header, that the validator set and system-contract addresses in the
+// extra-data are the ones the validator-set contract holds at the parent. The
+// snapshot adopts those bytes as the next span's validator set at header
+// verification, which has no state to check them against; this runs from block
+// validation once the parent has been executed, and rejects a header that names
+// any other set. A contract read that fails is an error, not a pass.
+func (c *Clique) verifySpanExtra(chain consensus.ChainHeaderReader, header *types.Header) error {
+	if !isSpanBoundary(chain.Config(), header.Number) {
+		return nil
+	}
+	if len(header.Extra) < extraVanity+extraSeal {
+		return errMissingSignature
+	}
+	want, err := c.spanExtra(header)
+	if err != nil {
+		return fmt.Errorf("span block %d: validator set unreadable at parent %x: %w", header.Number, header.ParentHash, err)
+	}
+	if have := header.Extra[extraVanity : len(header.Extra)-extraSeal]; !bytes.Equal(have, want) {
+		return errMismatchingSpanValidators
+	}
+	return nil
 }
 
 // isNextBlockPoS returns true when the block after number is a PoSA block.
