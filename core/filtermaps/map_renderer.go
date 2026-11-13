@@ -739,6 +739,14 @@ func (l *logIterator) updateChainView(cv *ChainView) bool {
 	if !matchViews(cv, l.chainView, l.blockNumber) {
 		return false
 	}
+	// A reorg that shortens the chain onto the iterator's current block passes
+	// matchViews (block l.blockNumber is unchanged) but leaves the delimiter flag
+	// set, so the next step would move onto l.blockNumber+1, one past the new head,
+	// and ChainView.BlockHash would panic. Reject the swap and let the caller
+	// restart from a consistent snapshot via errChainUpdate (ethereum/go-ethereum#35619).
+	if l.delimiter && l.blockNumber >= cv.HeadNumber() {
+		return false
+	}
 	l.chainView = cv
 	return true
 }
