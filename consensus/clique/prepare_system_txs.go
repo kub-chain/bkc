@@ -35,7 +35,7 @@ func (c *Clique) PrepareSystemTxs(chain consensus.ChainHeaderReader, header *typ
 	if parent == nil {
 		return errors.New("prepare system txs: parent not found")
 	}
-	upgradeCtx, err := c.londonUpgradeContext(chain, header, parent, snap)
+	upgradeCtx, err := c.zurichUpgradeContext(chain, header, parent, snap)
 	if err != nil {
 		return err
 	}

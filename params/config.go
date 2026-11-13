@@ -1018,6 +1018,14 @@ func (c *ChainConfig) IsOnLondon(num *big.Int, lastBlockTime uint64, blockTime u
 	return c.LondonBlock != nil && num != nil && c.LondonBlock.Cmp(num) == 0
 }
 
+// IsOnZurich returns whether num is exactly the Zurich fork block (the
+// activation block), mirroring IsOnLondon. The time arguments are unused:
+// Zurich is scheduled by block number, but the signature is kept in line with
+// the other fork activation predicates.
+func (c *ChainConfig) IsOnZurich(num *big.Int, lastBlockTime uint64, blockTime uint64) bool {
+	return c.ZurichBlock != nil && c.ZurichBlock.Block != nil && num != nil && c.ZurichBlock.Block.Cmp(num) == 0
+}
+
 // IsArrowGlacier returns whether num is either equal to the Arrow Glacier (EIP-4345) fork block or greater.
 func (c *ChainConfig) IsArrowGlacier(num *big.Int) bool {
 	return isBlockForked(c.ArrowGlacierBlock, num)

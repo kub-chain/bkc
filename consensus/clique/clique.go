@@ -28,6 +28,7 @@ import (
 	"math/big"
 	"math/rand"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ethereum/go-ethereum/accounts"
@@ -239,6 +240,8 @@ type Clique struct {
 	contractClient ContractClient    // Client for PoSA smart-contract calls
 	ethAPI         EthAPI            // Ethereum API for read-only contract queries
 	lock           sync.RWMutex      // Protects the val, signFn, signTxFn, and proposals fields
+
+	zurichActivationLogged atomic.Bool // Whether the Zurich activation banner has been printed
 
 	// The fields below are for testing only
 	fakeDiff bool // Skip difficulty verifications
@@ -1052,7 +1055,7 @@ func (c *Clique) Finalize(chain consensus.ChainHeaderReader, header *types.Heade
 	if parent == nil {
 		return consensus.ErrUnknownAncestor
 	}
-	upgradeCtx, err := c.londonUpgradeContext(chain, header, parent, snap)
+	upgradeCtx, err := c.zurichUpgradeContext(chain, header, parent, snap)
 	if err != nil {
 		return fmt.Errorf("finalize: %w", err)
 	}
@@ -1087,9 +1090,9 @@ func (c *Clique) Finalize(chain consensus.ChainHeaderReader, header *types.Heade
 		}
 	}
 
-	if c.config.IsOnLondon(header.Number, parent.Time, header.Time) {
-		if err := c.initializeLondonContract(statedb, header, cx, &txs, &sysReceipts, &systemTxs, gasPtr, false, snap); err != nil {
-			return fmt.Errorf("finalize: initializeLondonContract: %w", err)
+	if c.config.IsOnZurich(header.Number, parent.Time, header.Time) {
+		if err := c.initializeZurichContract(statedb, header, cx, &txs, &sysReceipts, &systemTxs, gasPtr, false, snap); err != nil {
+			return fmt.Errorf("finalize: initializeZurichContract: %w", err)
 		}
 	}
 
@@ -1160,10 +1163,10 @@ func (c *Clique) FinalizeAndAssemble(ctx context.Context, chain consensus.ChainH
 	// applying the upgrade here unconditionally would have the miner install the
 	// V4 bytecode on a block every importing node leaves alone -- the sealed block
 	// would then be rejected network-wide as an invalid merkle root. It also keeps
-	// londonUpgradeContext away from a nil contract client, which Finalize is
+	// zurichUpgradeContext away from a nil contract client, which Finalize is
 	// already protected from.
 	if chain.Config().IsChaophraya(header.Number) && c.contractClient != nil {
-		upgradeCtx, err := c.londonUpgradeContext(chain, header, parent, snap)
+		upgradeCtx, err := c.zurichUpgradeContext(chain, header, parent, snap)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1196,8 +1199,8 @@ func (c *Clique) FinalizeAndAssemble(ctx context.Context, chain consensus.ChainH
 			snap = &cpy
 		}
 
-		if c.config.IsOnLondon(header.Number, parent.Time, header.Time) {
-			if err := c.initializeLondonContract(statedb, header, cx, &newTxs, &newReceipts, nil, &header.GasUsed, true, snap); err != nil {
+		if c.config.IsOnZurich(header.Number, parent.Time, header.Time) {
+			if err := c.initializeZurichContract(statedb, header, cx, &newTxs, &newReceipts, nil, &header.GasUsed, true, snap); err != nil {
 				return nil, nil, err
 			}
 		}

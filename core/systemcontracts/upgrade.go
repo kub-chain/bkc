@@ -90,8 +90,8 @@ type Upgrade struct {
 // Adding a fork is one entry here; the dispatcher below needs no change.
 var upgrades = []Upgrade{
 	{
-		UpgradeName:  "london",
-		IsOnFork:     (*params.ChainConfig).IsOnLondon,
+		UpgradeName:  "zurich",
+		IsOnFork:     (*params.ChainConfig).IsOnZurich,
 		AtBlockBegin: false,
 		// StakeManagerStorage is upgraded in place -- same address as the existing
 		// StakeManagerStorageV3 deployment, just new bytecode. V4 is V3 plus the
