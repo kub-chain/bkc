@@ -17,6 +17,7 @@
 package fetcher
 
 import (
+	"bytes"
 	"errors"
 	"math/big"
 	"sync"
@@ -854,6 +855,52 @@ func TestEmptyBlockShortCircuit(t *testing.T) {
 		verifyImportEvent(t, imported, true)
 	}
 	verifyImportDone(t, imported)
+}
+
+// Tests that an empty post-Shanghai block assembled from its header alone keeps
+// the empty withdrawals list, so it encodes exactly like the block the sealer
+// produced.
+func TestEmptyBlockShortCircuitWithdrawals(t *testing.T) {
+	emptyRoot := types.EmptyWithdrawalsHash
+	header := &types.Header{
+		ParentHash:      genesis.Hash(),
+		Number:          big.NewInt(1),
+		Difficulty:      big.NewInt(1),
+		GasLimit:        genesis.GasLimit(),
+		Time:            genesis.Time() + 1,
+		WithdrawalsHash: &emptyRoot,
+	}
+	sealed := types.NewBlock(header, &types.Body{Withdrawals: []*types.Withdrawal{}}, nil, trie.NewStackTrie(nil))
+	blocks := map[common.Hash]*types.Block{sealed.Hash(): sealed}
+
+	tester := newTester(false)
+	defer tester.fetcher.Stop()
+	headerFetcher := tester.makeHeaderFetcher("valid", blocks, -gatherSlack)
+	bodyFetcher := tester.makeBodyFetcher("valid", blocks, 0)
+
+	completing := make(chan []common.Hash)
+	tester.fetcher.completingHook = func(hashes []common.Hash) { completing <- hashes }
+
+	imported := make(chan interface{})
+	tester.fetcher.importedHook = func(header *types.Header, block *types.Block) { imported <- block }
+
+	tester.fetcher.Notify("valid", sealed.Hash(), 1, time.Now().Add(-arriveTimeout), headerFetcher, bodyFetcher)
+	verifyCompletingEvent(t, completing, false)
+
+	select {
+	case got := <-imported:
+		block := got.(*types.Block)
+		if block.Withdrawals() == nil {
+			t.Fatalf("empty post-Shanghai block imported without a withdrawals list")
+		}
+		want, _ := rlp.EncodeToBytes(sealed)
+		have, _ := rlp.EncodeToBytes(block)
+		if !bytes.Equal(want, have) {
+			t.Fatalf("block encoding mismatch: have %d bytes, want %d bytes", len(have), len(want))
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("import timeout")
+	}
 }
 
 // Tests that a peer is unable to use unbounded memory with sending infinite

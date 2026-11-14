@@ -547,10 +547,15 @@ func (f *BlockFetcher) loop() {
 						announce.header = header
 						announce.time = task.time
 
-						if header.TxHash == types.EmptyTxsHash && header.UncleHash == types.EmptyUncleHash {
+						if header.EmptyBody() {
 							log.Trace("Block empty, skipping body retrieval", "peer", announce.origin, "number", header.Number, "hash", header.Hash())
 
 							block := types.NewBlockWithHeader(header)
+							if header.WithdrawalsHash != nil {
+								// Post-Shanghai bodies carry an (empty) withdrawals list; keep it so the
+								// block is stored with the same encoding as one received in full.
+								block = block.WithBody(types.Body{Withdrawals: []*types.Withdrawal{}})
+							}
 							block.ReceivedAt = task.time
 
 							complete = append(complete, block)
