@@ -1683,3 +1683,59 @@ func TestTruncateOverHead(t *testing.T) {
 		t.Fatalf("Unexpected bytes, want: %v, got: %v", data, got[0])
 	}
 }
+
+// TestOpenTableWithoutMetadata checks that a table written before the metadata
+// file existed keeps all of its items when it's opened, instead of being
+// truncated to the zero flushOffset of the freshly created metadata.
+func TestOpenTableWithoutMetadata(t *testing.T) {
+	const (
+		items    = 35
+		dataSize = 10
+		fileSize = 100
+	)
+	dir := t.TempDir()
+	fn := fmt.Sprintf("t-%d", rand.Uint64())
+	open := func() *freezerTable {
+		f, err := newTable(dir, fn, metrics.NewMeter(), metrics.NewMeter(), metrics.NewGauge(), fileSize, freezerTableConfig{noSnappy: true}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	f := open()
+	writeChunks(t, f, items, dataSize)
+	f.Close()
+
+	// Drop the metadata, leaving the table as an old release wrote it
+	if err := os.Remove(filepath.Join(dir, fmt.Sprintf("%s.meta", fn))); err != nil {
+		t.Fatal(err)
+	}
+	want := make(map[uint64][]byte)
+	for i := 0; i < items; i++ {
+		want[uint64(i)] = getChunk(dataSize, i)
+	}
+	// Open twice: once without metadata, once with the recovered one
+	for i := 0; i < 2; i++ {
+		f = open()
+		if have := f.items.Load(); have != items {
+			t.Fatalf("open %d: item count mismatch, have %d, want %d", i, have, items)
+		}
+		if have, want := f.metadata.flushOffset, int64((items+1)*indexEntrySize); have != want {
+			t.Fatalf("open %d: flush offset mismatch, have %d, want %d", i, have, want)
+		}
+		checkRetrieve(t, f, want)
+		f.Close()
+	}
+	// The table must still be writable
+	f = open()
+	batch := f.newBatch()
+	if err := batch.AppendRaw(items, getChunk(dataSize, items)); err != nil {
+		t.Fatal(err)
+	}
+	if err := batch.commit(); err != nil {
+		t.Fatal(err)
+	}
+	want[items] = getChunk(dataSize, items)
+	checkRetrieve(t, f, want)
+	f.Close()
+}

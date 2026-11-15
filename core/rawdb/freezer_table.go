@@ -173,11 +173,34 @@ func newTable(path string, name string, readMeter, writeMeter *metrics.Meter, si
 	}
 	// Load metadata from the file. The tag will be true if legacy metadata
 	// is detected.
+	// Tables written before the metadata file existed (geth <= 1.10.16) have
+	// items in the index but an empty metadata file. Handle them as legacy
+	// tables, otherwise the zero flushOffset of the freshly created metadata
+	// makes the repair truncate the entire table.
+	var legacy bool
+	if !readonly {
+		mstat, err := meta.Stat()
+		if err != nil {
+			meta.Close()
+			index.Close()
+			return nil, err
+		}
+		istat, err := index.Stat()
+		if err != nil {
+			meta.Close()
+			index.Close()
+			return nil, err
+		}
+		legacy = mstat.Size() == 0 && istat.Size() > indexEntrySize
+	}
 	metadata, err := newMetadata(meta)
 	if err != nil {
 		meta.Close()
 		index.Close()
 		return nil, err
+	}
+	if legacy {
+		metadata.version = freezerTableV1
 	}
 	// Create the table and repair any past inconsistency
 	tab := &freezerTable{

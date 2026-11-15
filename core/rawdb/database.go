@@ -324,6 +324,10 @@ func Open(db ethdb.KeyValueStore, opts OpenOptions) (ethdb.Database, error) {
 	}
 	// Freezer is consistent with the key-value database, permit combining the two
 	if !opts.ReadOnly {
+		if err := migrateLegacyDifficulty(db, frdb, chainFreezerDir); err != nil {
+			frdb.Close()
+			return nil, err
+		}
 		frdb.wg.Add(1)
 		go func() {
 			frdb.freeze(db)
