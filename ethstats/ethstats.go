@@ -77,6 +77,7 @@ type fullNodeBackend interface {
 	BlockByNumber(ctx context.Context, number rpc.BlockNumber) (*types.Block, error)
 	CurrentBlock() *types.Header
 	SuggestGasTipCap(ctx context.Context) (*big.Int, error)
+	GetTd(ctx context.Context, hash common.Hash) *big.Int
 }
 
 // miningNodeBackend is a backend that can tell whether the local miner is
@@ -679,6 +680,7 @@ func (s *Service) reportBlock(conn *connWrapper, header *types.Header) error {
 func (s *Service) assembleBlockStats(header *types.Header) *blockStats {
 	// Gather the block infos from the local blockchain
 	var (
+		td     = "0"
 		txs    []txStats
 		uncles []*types.Header
 	)
@@ -693,6 +695,10 @@ func (s *Service) assembleBlockStats(header *types.Header) *blockStats {
 		block, _ := fullBackend.BlockByNumber(context.Background(), rpc.BlockNumber(header.Number.Uint64()))
 		if block == nil {
 			return nil
+		}
+		// TD is still tracked on clique/PoSA chains, report it when known.
+		if total := fullBackend.GetTd(context.Background(), header.Hash()); total != nil {
+			td = total.String()
 		}
 		txs = make([]txStats, len(block.Transactions()))
 		for i, tx := range block.Transactions() {
@@ -718,7 +724,7 @@ func (s *Service) assembleBlockStats(header *types.Header) *blockStats {
 		GasUsed:    header.GasUsed,
 		GasLimit:   header.GasLimit,
 		Diff:       header.Difficulty.String(),
-		TotalDiff:  "0", // unknown post-merge with pruned chain tail
+		TotalDiff:  td,
 		Txs:        txs,
 		TxHash:     header.TxHash,
 		Root:       header.Root,
