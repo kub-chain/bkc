@@ -422,6 +422,21 @@ func (cc *ContractClient) GetCurrentValidatorsWithSuperNode(headerHash common.Ha
 		}
 	}
 
+	// From Zurich the super node is the one getValidators returns. The
+	// contract switches it two blocks before the valid block of a change,
+	// which is the state the header closing the span is built on, so the
+	// snapshot adopts the new super node in the span SlashManager starts to
+	// accept it. superNode() below returns the new one right after the
+	// change: with a valid block two spans ahead that left one span in which
+	// neither super node could seal a backup block.
+	if cc.config.IsZurich(new(big.Int).Sub(blockNumber, common.Big1)) {
+		return valz, &ctypes.SystemContracts{
+			StakeManager: (*ret2)[0],
+			SlashManager: (*ret2)[1],
+			SuperNode:    (*ret2)[2],
+		}, nil
+	}
+
 	method = "stakeManagerStorage"
 	data, err = cc.validatorSetABI.Pack(method)
 	if err != nil {
