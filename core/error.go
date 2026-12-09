@@ -32,6 +32,10 @@ var (
 	// ErrBlockOversized is returned if the size of the RLP-encoded block
 	// exceeds the cap established by EIP 7934
 	ErrBlockOversized = errors.New("block RLP-encoded size exceeds maximum")
+
+	// ErrSystemTxNotLast is returned if a PoSA block places a user transaction
+	// after a system transaction. System txs must all come last.
+	ErrSystemTxNotLast = errors.New("user transaction after system transaction")
 )
 
 // List of evm-call-message pre-checking errors. All state transition messages will
