@@ -54,7 +54,6 @@ import (
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rlp"
-	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/ethereum/go-ethereum/trie"
 	"github.com/holiman/uint256"
 )
@@ -1961,11 +1960,15 @@ func (c *Clique) distributeIncoming(val common.Address, statedb *state.StateDB, 
 // commitSpan selects the next validator set and sends the CommitSpan transaction.
 func (c *Clique) commitSpan(val common.Address, statedb *state.StateDB, header *types.Header, cx ctypes.ChainContext,
 	txs *[]*types.Transaction, receipts *[]*types.Receipt, receivedTxs *[]*types.Transaction, usedGas *uint64, mining bool) error {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	parent := cx.GetHeader(header.ParentHash, header.Number.Uint64()-1)
-	confirmBlockNr, _ := c.ethAPI.GetHeaderTypeByNumber(ctx, rpc.BlockNumber(parent.Number.Uint64()-5))
-	newValidators, _ := c.selectNextValidatorSet(parent, confirmBlockNr)
+	if parent == nil {
+		return consensus.ErrUnknownAncestor
+	}
+	seedBlock, err := spanSeedHeader(cx, parent)
+	if err != nil {
+		return err
+	}
+	newValidators, _ := c.selectNextValidatorSet(parent, seedBlock)
 	var validators []ctypes.MinimalVal
 	for _, v := range newValidators {
 		validators = append(validators, v.MinimalVal())
@@ -2018,6 +2021,29 @@ func (c *Clique) IsInturn(chain consensus.ChainHeaderReader, header *types.Heade
 		return true
 	}
 	return snap.inturn(number, signer)
+}
+
+// spanSeedHeader returns the block at parent.Number-5, whose hash seeds the next
+// validator-set selection, found by following ParentHash on parent's own branch.
+// Looking it up by number would read the node's current canonical chain instead,
+// which is still the old branch while a reorg of more than 5 blocks is being
+// imported: nodes would then derive different validator sets for the same block
+// and split. On the canonical chain both lookups return the same header, so
+// blocks already in the chain keep their validator sets.
+func spanSeedHeader(chain consensus.ChainHeaderReader, parent *types.Header) (*types.Header, error) {
+	// The seed block is parent.Number-5; refuse heights where that underflows.
+	if parent.Number.Uint64() < 5 {
+		return nil, fmt.Errorf("span seed: parent %d has no block at -5", parent.Number.Uint64())
+	}
+	header := parent
+	// Step back 5 parents: parent.Number-5 on this branch.
+	for range 5 {
+		header = chain.GetHeader(header.ParentHash, header.Number.Uint64()-1)
+		if header == nil {
+			return nil, consensus.ErrUnknownAncestor
+		}
+	}
+	return header, nil
 }
 
 // selectNextValidatorSet uses weighted-random selection over eligible validators
