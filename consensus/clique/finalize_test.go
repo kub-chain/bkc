@@ -77,7 +77,6 @@ func TestFinalizeSystemTxs(t *testing.T) {
 	)
 	newEngine := func(t *testing.T) (*Clique, *mock.MockContractClient) {
 		client := mock.NewMockContractClient(gomock.NewController(t))
-		client.EXPECT().SetBKCValidatorAddress(gomock.Any()).AnyTimes()
 		engine := New(config, rawdb.NewMemoryDatabase(), nil, client)
 		engine.recents.Add(parent.Hash(), &Snapshot{Number: 149, Hash: parent.Hash(), SystemContracts: ctypes.SystemContracts{StakeManager: stakeManager}})
 		return engine, client

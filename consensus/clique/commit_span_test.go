@@ -57,15 +57,17 @@ func TestSelectNextValidatorSet(t *testing.T) {
 	var (
 		parent = &types.Header{Number: big.NewInt(175)}
 		seed   = &types.Header{Number: big.NewInt(170), Extra: []byte("seed")}
+		// The validator-set contract the selection reads from.
+		validatorSet = common.HexToAddress("0x00000000000000000000000000000000000000a1")
 	)
 	newEngine := func(t *testing.T, vals []*ctypes.Validator, err error) *Clique {
 		client := mock.NewMockContractClient(gomock.NewController(t))
-		client.EXPECT().GetEligibleValidators(parent.Hash(), uint64(175)).Return(vals, err)
+		client.EXPECT().GetEligibleValidators(validatorSet, parent.Hash(), uint64(175)).Return(vals, err)
 		return New(commitSpanTestConfig(), rawdb.NewMemoryDatabase(), nil, client)
 	}
 
 	t.Run("unchanged selection", func(t *testing.T) {
-		got, err := newEngine(t, eligibleValidators(100, 200, 300, 400, 500), nil).selectNextValidatorSet(parent, seed)
+		got, err := newEngine(t, eligibleValidators(100, 200, 300, 400, 500), nil).selectNextValidatorSet(validatorSet, parent, seed)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -82,7 +84,7 @@ func TestSelectNextValidatorSet(t *testing.T) {
 		}
 	})
 	t.Run("all zero voting power", func(t *testing.T) {
-		got, err := newEngine(t, eligibleValidators(0, 0, 0), nil).selectNextValidatorSet(parent, seed)
+		got, err := newEngine(t, eligibleValidators(0, 0, 0), nil).selectNextValidatorSet(validatorSet, parent, seed)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -91,14 +93,14 @@ func TestSelectNextValidatorSet(t *testing.T) {
 		}
 	})
 	t.Run("empty list", func(t *testing.T) {
-		_, err := newEngine(t, nil, nil).selectNextValidatorSet(parent, seed)
+		_, err := newEngine(t, nil, nil).selectNextValidatorSet(validatorSet, parent, seed)
 		if !errors.Is(err, errNoEligibleValidators) {
 			t.Fatalf("have %v, want %v", err, errNoEligibleValidators)
 		}
 	})
 	t.Run("contract call fails", func(t *testing.T) {
 		callErr := errors.New("execution reverted")
-		_, err := newEngine(t, nil, callErr).selectNextValidatorSet(parent, seed)
+		_, err := newEngine(t, nil, callErr).selectNextValidatorSet(validatorSet, parent, seed)
 		if !errors.Is(err, callErr) {
 			t.Fatalf("have %v, want %v", err, callErr)
 		}
@@ -137,8 +139,7 @@ func TestFinalizeCommitSpanFailure(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			client := mock.NewMockContractClient(ctrl)
-			client.EXPECT().SetBKCValidatorAddress(gomock.Any()).AnyTimes()
-			client.EXPECT().GetEligibleValidators(gomock.Any(), gomock.Any()).Return(tt.vals, tt.callErr).AnyTimes()
+			client.EXPECT().GetEligibleValidators(gomock.Any(), gomock.Any(), gomock.Any()).Return(tt.vals, tt.callErr).AnyTimes()
 
 			// No eth API: the seed is found by walking the chain, not by an RPC lookup.
 			engine := New(config, rawdb.NewMemoryDatabase(), nil, client)

@@ -41,17 +41,17 @@ func (m *MockContractClient) EXPECT() *MockContractClientMockRecorder {
 }
 
 // CommitSpan mocks base method.
-func (m *MockContractClient) CommitSpan(arg0 common.Address, arg1 *state.StateDB, arg2 *types.Header, arg3 ctypes.ChainContext, arg4 *[]*types.Transaction, arg5 *[]*types.Receipt, arg6 *[]*types.Transaction, arg7 *uint64, arg8 bool, arg9 []byte) error {
+func (m *MockContractClient) CommitSpan(arg0, arg1 common.Address, arg2 *state.StateDB, arg3 *types.Header, arg4 ctypes.ChainContext, arg5 *[]*types.Transaction, arg6 *[]*types.Receipt, arg7 *[]*types.Transaction, arg8 *uint64, arg9 bool, arg10 []byte) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "CommitSpan", arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9)
+	ret := m.ctrl.Call(m, "CommitSpan", arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // CommitSpan indicates an expected call of CommitSpan.
-func (mr *MockContractClientMockRecorder) CommitSpan(arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9 interface{}) *gomock.Call {
+func (mr *MockContractClientMockRecorder) CommitSpan(arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10 interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CommitSpan", reflect.TypeOf((*MockContractClient)(nil).CommitSpan), arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CommitSpan", reflect.TypeOf((*MockContractClient)(nil).CommitSpan), arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10)
 }
 
 // DistributeToValidator mocks base method.
@@ -174,24 +174,24 @@ func (mr *MockContractClientMockRecorder) GetBurnRatio(arg0, arg1, arg2 interfac
 }
 
 // GetCurrentSpan mocks base method.
-func (m *MockContractClient) GetCurrentSpan(arg0 context.Context, arg1 *types.Header) (*big.Int, error) {
+func (m *MockContractClient) GetCurrentSpan(arg0 context.Context, arg1 *types.Header, arg2 common.Address) (*big.Int, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "GetCurrentSpan", arg0, arg1)
+	ret := m.ctrl.Call(m, "GetCurrentSpan", arg0, arg1, arg2)
 	ret0, _ := ret[0].(*big.Int)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // GetCurrentSpan indicates an expected call of GetCurrentSpan.
-func (mr *MockContractClientMockRecorder) GetCurrentSpan(arg0, arg1 interface{}) *gomock.Call {
+func (mr *MockContractClientMockRecorder) GetCurrentSpan(arg0, arg1, arg2 interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetCurrentSpan", reflect.TypeOf((*MockContractClient)(nil).GetCurrentSpan), arg0, arg1)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetCurrentSpan", reflect.TypeOf((*MockContractClient)(nil).GetCurrentSpan), arg0, arg1, arg2)
 }
 
 // GetCurrentValidators mocks base method.
-func (m *MockContractClient) GetCurrentValidators(arg0 common.Hash, arg1 *big.Int) ([]*ctypes.Validator, *ctypes.SystemContracts, error) {
+func (m *MockContractClient) GetCurrentValidators(arg0 common.Address, arg1 common.Hash, arg2 *big.Int) ([]*ctypes.Validator, *ctypes.SystemContracts, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "GetCurrentValidators", arg0, arg1)
+	ret := m.ctrl.Call(m, "GetCurrentValidators", arg0, arg1, arg2)
 	ret0, _ := ret[0].([]*ctypes.Validator)
 	ret1, _ := ret[1].(*ctypes.SystemContracts)
 	ret2, _ := ret[2].(error)
@@ -199,15 +199,15 @@ func (m *MockContractClient) GetCurrentValidators(arg0 common.Hash, arg1 *big.In
 }
 
 // GetCurrentValidators indicates an expected call of GetCurrentValidators.
-func (mr *MockContractClientMockRecorder) GetCurrentValidators(arg0, arg1 interface{}) *gomock.Call {
+func (mr *MockContractClientMockRecorder) GetCurrentValidators(arg0, arg1, arg2 interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetCurrentValidators", reflect.TypeOf((*MockContractClient)(nil).GetCurrentValidators), arg0, arg1)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetCurrentValidators", reflect.TypeOf((*MockContractClient)(nil).GetCurrentValidators), arg0, arg1, arg2)
 }
 
 // GetCurrentValidatorsWithSuperNode mocks base method.
-func (m *MockContractClient) GetCurrentValidatorsWithSuperNode(arg0 common.Hash, arg1 *big.Int) ([]*ctypes.Validator, *ctypes.SystemContracts, error) {
+func (m *MockContractClient) GetCurrentValidatorsWithSuperNode(arg0 common.Address, arg1 common.Hash, arg2 *big.Int) ([]*ctypes.Validator, *ctypes.SystemContracts, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "GetCurrentValidatorsWithSuperNode", arg0, arg1)
+	ret := m.ctrl.Call(m, "GetCurrentValidatorsWithSuperNode", arg0, arg1, arg2)
 	ret0, _ := ret[0].([]*ctypes.Validator)
 	ret1, _ := ret[1].(*ctypes.SystemContracts)
 	ret2, _ := ret[2].(error)
@@ -215,9 +215,9 @@ func (m *MockContractClient) GetCurrentValidatorsWithSuperNode(arg0 common.Hash,
 }
 
 // GetCurrentValidatorsWithSuperNode indicates an expected call of GetCurrentValidatorsWithSuperNode.
-func (mr *MockContractClientMockRecorder) GetCurrentValidatorsWithSuperNode(arg0, arg1 interface{}) *gomock.Call {
+func (mr *MockContractClientMockRecorder) GetCurrentValidatorsWithSuperNode(arg0, arg1, arg2 interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetCurrentValidatorsWithSuperNode", reflect.TypeOf((*MockContractClient)(nil).GetCurrentValidatorsWithSuperNode), arg0, arg1)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetCurrentValidatorsWithSuperNode", reflect.TypeOf((*MockContractClient)(nil).GetCurrentValidatorsWithSuperNode), arg0, arg1, arg2)
 }
 
 // GetElasticityMultiplier mocks base method.
@@ -236,18 +236,18 @@ func (mr *MockContractClientMockRecorder) GetElasticityMultiplier(arg0, arg1, ar
 }
 
 // GetEligibleValidators mocks base method.
-func (m *MockContractClient) GetEligibleValidators(arg0 common.Hash, arg1 uint64) ([]*ctypes.Validator, error) {
+func (m *MockContractClient) GetEligibleValidators(arg0 common.Address, arg1 common.Hash, arg2 uint64) ([]*ctypes.Validator, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "GetEligibleValidators", arg0, arg1)
+	ret := m.ctrl.Call(m, "GetEligibleValidators", arg0, arg1, arg2)
 	ret0, _ := ret[0].([]*ctypes.Validator)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // GetEligibleValidators indicates an expected call of GetEligibleValidators.
-func (mr *MockContractClientMockRecorder) GetEligibleValidators(arg0, arg1 interface{}) *gomock.Call {
+func (mr *MockContractClientMockRecorder) GetEligibleValidators(arg0, arg1, arg2 interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetEligibleValidators", reflect.TypeOf((*MockContractClient)(nil).GetEligibleValidators), arg0, arg1)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetEligibleValidators", reflect.TypeOf((*MockContractClient)(nil).GetEligibleValidators), arg0, arg1, arg2)
 }
 
 // GetKKUB mocks base method.
@@ -326,18 +326,18 @@ func (mr *MockContractClientMockRecorder) GetSoloSlashRate(arg0, arg1, arg2 inte
 }
 
 // GetStakeManagerStorage mocks base method.
-func (m *MockContractClient) GetStakeManagerStorage(arg0 context.Context, arg1 *types.Header) (common.Address, error) {
+func (m *MockContractClient) GetStakeManagerStorage(arg0 context.Context, arg1 *types.Header, arg2 common.Address) (common.Address, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "GetStakeManagerStorage", arg0, arg1)
+	ret := m.ctrl.Call(m, "GetStakeManagerStorage", arg0, arg1, arg2)
 	ret0, _ := ret[0].(common.Address)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // GetStakeManagerStorage indicates an expected call of GetStakeManagerStorage.
-func (mr *MockContractClientMockRecorder) GetStakeManagerStorage(arg0, arg1 interface{}) *gomock.Call {
+func (mr *MockContractClientMockRecorder) GetStakeManagerStorage(arg0, arg1, arg2 interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetStakeManagerStorage", reflect.TypeOf((*MockContractClient)(nil).GetStakeManagerStorage), arg0, arg1)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetStakeManagerStorage", reflect.TypeOf((*MockContractClient)(nil).GetStakeManagerStorage), arg0, arg1, arg2)
 }
 
 // GetStakeManagerVault mocks base method.
@@ -438,18 +438,6 @@ func (m *MockContractClient) IsSlashed(arg0 common.Address, arg1 consensus.Chain
 func (mr *MockContractClientMockRecorder) IsSlashed(arg0, arg1, arg2, arg3, arg4 interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "IsSlashed", reflect.TypeOf((*MockContractClient)(nil).IsSlashed), arg0, arg1, arg2, arg3, arg4)
-}
-
-// SetBKCValidatorAddress mocks base method.
-func (m *MockContractClient) SetBKCValidatorAddress(arg0 common.Address) {
-	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "SetBKCValidatorAddress", arg0)
-}
-
-// SetBKCValidatorAddress indicates an expected call of SetBKCValidatorAddress.
-func (mr *MockContractClientMockRecorder) SetBKCValidatorAddress(arg0 interface{}) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetBKCValidatorAddress", reflect.TypeOf((*MockContractClient)(nil).SetBKCValidatorAddress), arg0)
 }
 
 // SetSigner mocks base method.

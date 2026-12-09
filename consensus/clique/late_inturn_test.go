@@ -152,7 +152,7 @@ func TestPreviousBlockSlashedSpanFirst(t *testing.T) {
 
 			if tt.wantPenalty {
 				spanNumber := big.NewInt(2)
-				client.EXPECT().GetCurrentSpan(gomock.Any(), header).Return(spanNumber, nil)
+				client.EXPECT().GetCurrentSpan(gomock.Any(), header, config.Clique.ValidatorContract).Return(spanNumber, nil)
 				client.EXPECT().IsSlashed(slashManager, chain, tt.wantSigner, spanNumber, parent).Return(false, nil)
 			}
 			penalty, err := engine.isPreviousBlockSlashed(chain, snap, parent, header)
