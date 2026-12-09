@@ -59,8 +59,8 @@ func (c *posaChain) Engine() consensus.Engine    { return c.engine }
 func (c *posaChain) Config() *params.ChainConfig { return c.config }
 
 // TestProcessSystemTxOrder checks that Process rejects a PoSA block with a user
-// tx after a system tx: such a block executes the user tx
-// first, so receipts matched back by position would land on the wrong tx.
+// tx after a system tx: such a block executes the user tx first, so receipts
+// matched back by position would land on the wrong tx.
 func TestProcessSystemTxOrder(t *testing.T) {
 	var (
 		key, _ = crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
