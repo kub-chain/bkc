@@ -187,6 +187,10 @@ var (
 	// errInvalidSpan is returned when the committed span is invalid.
 	errInvalidSpan = errors.New("invalid span")
 
+	// errNoEligibleValidators is returned when the validator-set contract has
+	// no eligible validator to choose the next span from.
+	errNoEligibleValidators = errors.New("no eligible validators")
+
 	// errUnexpectedSystemTx is returned if a block carries a system transaction
 	// that none of the block's system calls consumed.
 	errUnexpectedSystemTx = errors.New("unexpected system transaction")
@@ -1966,14 +1970,20 @@ func (c *Clique) commitSpan(val common.Address, statedb *state.StateDB, header *
 	}
 	seedBlock, err := spanSeedHeader(cx, parent)
 	if err != nil {
-		return err
+		return fmt.Errorf("commitSpan: %w", err)
 	}
-	newValidators, _ := c.selectNextValidatorSet(parent, seedBlock)
+	newValidators, err := c.selectNextValidatorSet(parent, seedBlock)
+	if err != nil {
+		return fmt.Errorf("commitSpan: %w", err)
+	}
 	var validators []ctypes.MinimalVal
 	for _, v := range newValidators {
 		validators = append(validators, v.MinimalVal())
 	}
-	validatorBytes, _ := rlp.EncodeToBytes(validators)
+	validatorBytes, err := rlp.EncodeToBytes(validators)
+	if err != nil {
+		return fmt.Errorf("commitSpan: encode validators: %w", err)
+	}
 	return c.contractClient.CommitSpan(val, statedb, header, cx, txs, receipts, receivedTxs, usedGas, mining, validatorBytes)
 }
 
@@ -2053,7 +2063,15 @@ func (c *Clique) selectNextValidatorSet(parent *types.Header, seedBlock *types.H
 	seedBytes := ToBytes32(seedBlock.Hash().Bytes()[:32])
 	seed := int64(binary.BigEndian.Uint64(seedBytes[:]))
 	r := rand.New(rand.NewSource(seed))
-	newValidators, _ := c.contractClient.GetEligibleValidators(parent.Hash(), parent.Number.Uint64())
+	newValidators, err := c.contractClient.GetEligibleValidators(parent.Hash(), parent.Number.Uint64())
+	if err != nil {
+		return nil, fmt.Errorf("getEligibleValidators: %w", err)
+	}
+	// An empty list has nothing to pick from: newValidators[index] below
+	// would index out of range.
+	if len(newValidators) == 0 {
+		return nil, errNoEligibleValidators
+	}
 	votingPower := make([]uint64, len(newValidators))
 	for idx, validator := range newValidators {
 		votingPower[idx] = uint64(validator.VotingPower)
