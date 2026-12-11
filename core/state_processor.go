@@ -117,6 +117,12 @@ func (p *StateProcessor) Process(ctx context.Context, block *types.Block, stated
 					systemTxs = append(systemTxs, tx)
 					continue
 				}
+				// System txs run in Finalize after all user txs, and their receipts are
+				// appended last. Receipts are matched to txs by position, so the body must
+				// list system txs last too.
+				if len(systemTxs) > 0 {
+					return nil, fmt.Errorf("%w: tx %d [%v] follows system tx %v", ErrSystemTxNotLast, i, tx.Hash().Hex(), systemTxs[0].Hash().Hex())
+				}
 			}
 		}
 		msg, err := TransactionToMessage(tx, signer, header.BaseFee)

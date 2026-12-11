@@ -54,7 +54,6 @@ import (
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rlp"
-	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/ethereum/go-ethereum/trie"
 	"github.com/holiman/uint256"
 )
@@ -187,6 +186,10 @@ var (
 
 	// errInvalidSpan is returned when the committed span is invalid.
 	errInvalidSpan = errors.New("invalid span")
+
+	// errNoEligibleValidators is returned when the validator-set contract has
+	// no eligible validator to choose the next span from.
+	errNoEligibleValidators = errors.New("no eligible validators")
 
 	// errUnexpectedSystemTx is returned if a block carries a system transaction
 	// that none of the block's system calls consumed.
@@ -813,9 +816,6 @@ func (c *Clique) verifySealPoS(snap *Snapshot, header *types.Header, parents []*
 // Prepare implements consensus.Engine, preparing all the consensus fields of the
 // header for running the transactions on top.
 func (c *Clique) Prepare(chain consensus.ChainHeaderReader, header *types.Header) error {
-	if c.contractClient != nil {
-		c.contractClient.SetBKCValidatorAddress(c.getValidatorContract(header))
-	}
 	number := header.Number.Uint64()
 	// Pre-Erawan: zero the Coinbase so a vote can be placed there.
 	// Post-Erawan: leave Coinbase as-is (it carries the fee recipient); votes go into MixDigest.
@@ -917,7 +917,7 @@ func (c *Clique) Prepare(chain consensus.ChainHeaderReader, header *types.Header
 
 	if c.config.IsBasel(header.Number) && header.Number.Cmp(new(big.Int).Add(c.config.BaselBlock.Block, common.Big1)) == 0 {
 		var systemContracts *ctypes.SystemContracts
-		_, systemContracts, err = c.contractClient.GetCurrentValidatorsWithSuperNode(header.ParentHash, new(big.Int).SetUint64(number+1))
+		_, systemContracts, err = c.contractClient.GetCurrentValidatorsWithSuperNode(c.getValidatorContract(header), header.ParentHash, new(big.Int).SetUint64(number+1))
 		if err != nil {
 			log.Error("GetCurrentValidatorsWithSuperNode (Basel activation)", "err", err)
 			return errors.New("unknown validators")
@@ -1002,7 +1002,7 @@ func (c *Clique) isPreviousBlockSlashed(chain consensus.ChainHeaderReader, snap 
 	previousInturnSigner := inturnSnap.getInturnSigner(header.Number.Uint64() - 1)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	currentSpan, err := c.contractClient.GetCurrentSpan(ctx, header)
+	currentSpan, err := c.contractClient.GetCurrentSpan(ctx, header, c.getValidatorContract(header))
 	if err != nil {
 		return false, err
 	}
@@ -1032,7 +1032,6 @@ func (c *Clique) Finalize(chain consensus.ChainHeaderReader, header *types.Heade
 	}
 
 	validatorContract := c.getValidatorContract(header)
-	c.contractClient.SetBKCValidatorAddress(validatorContract)
 	snap, err := c.snapshot(chain, header.Number.Uint64()-1, header.ParentHash, nil)
 	if err != nil {
 		return fmt.Errorf("finalize: snapshot: %w", err)
@@ -1272,7 +1271,7 @@ func (c *Clique) Authorize(signer common.Address, signFn SignerFn, signTxFn ctyp
 func (c *Clique) applyLausanneHardfork(header *types.Header, state *state.StateDB, stakeManager common.Address, slashManager common.Address) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	stakeManagerStorage, err := c.contractClient.GetStakeManagerStorage(ctx, header)
+	stakeManagerStorage, err := c.contractClient.GetStakeManagerStorage(ctx, header, c.getValidatorContract(header))
 	if err != nil {
 		return fmt.Errorf("failed to get stake manager storage: %v", err)
 	}
@@ -1324,7 +1323,7 @@ func (c *Clique) applyLausanneHardfork(header *types.Header, state *state.StateD
 func (c *Clique) applyBaselHardfork(header *types.Header, state *state.StateDB, stakeManager common.Address, slashManager common.Address) (uint64, common.Address, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	stakeManagerStorage, err := c.contractClient.GetStakeManagerStorage(ctx, header)
+	stakeManagerStorage, err := c.contractClient.GetStakeManagerStorage(ctx, header, c.getValidatorContract(header))
 	if err != nil {
 		return 0, common.Address{}, fmt.Errorf("failed to get stake manager storage: %v", err)
 	}
@@ -1626,7 +1625,7 @@ func (c *Clique) Seal(chain consensus.ChainHeaderReader, block *types.Block, res
 		}
 		sctx := context.Background()
 		inturnSigner := snap.getInturnSigner(header.Number.Uint64())
-		currentSpan, err := c.contractClient.GetCurrentSpan(sctx, header)
+		currentSpan, err := c.contractClient.GetCurrentSpan(sctx, header, c.getValidatorContract(header))
 		if err != nil {
 			return err
 		}
@@ -1925,7 +1924,7 @@ func (c *Clique) slash(spoiledVal common.Address, chain consensus.ChainHeaderRea
 	txs *[]*types.Transaction, receipts *[]*types.Receipt, receivedTxs *[]*types.Transaction, usedGas *uint64, mining bool, snap *Snapshot) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	currentSpan, err := c.contractClient.GetCurrentSpan(ctx, header)
+	currentSpan, err := c.contractClient.GetCurrentSpan(ctx, header, c.getValidatorContract(header))
 	if err != nil {
 		return err
 	}
@@ -1961,17 +1960,28 @@ func (c *Clique) distributeIncoming(val common.Address, statedb *state.StateDB, 
 // commitSpan selects the next validator set and sends the CommitSpan transaction.
 func (c *Clique) commitSpan(val common.Address, statedb *state.StateDB, header *types.Header, cx ctypes.ChainContext,
 	txs *[]*types.Transaction, receipts *[]*types.Receipt, receivedTxs *[]*types.Transaction, usedGas *uint64, mining bool) error {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	validatorSet := c.getValidatorContract(header)
 	parent := cx.GetHeader(header.ParentHash, header.Number.Uint64()-1)
-	confirmBlockNr, _ := c.ethAPI.GetHeaderTypeByNumber(ctx, rpc.BlockNumber(parent.Number.Uint64()-5))
-	newValidators, _ := c.selectNextValidatorSet(parent, confirmBlockNr)
+	if parent == nil {
+		return consensus.ErrUnknownAncestor
+	}
+	seedBlock, err := spanSeedHeader(cx, parent)
+	if err != nil {
+		return fmt.Errorf("commitSpan: %w", err)
+	}
+	newValidators, err := c.selectNextValidatorSet(validatorSet, parent, seedBlock)
+	if err != nil {
+		return fmt.Errorf("commitSpan: %w", err)
+	}
 	var validators []ctypes.MinimalVal
 	for _, v := range newValidators {
 		validators = append(validators, v.MinimalVal())
 	}
-	validatorBytes, _ := rlp.EncodeToBytes(validators)
-	return c.contractClient.CommitSpan(val, statedb, header, cx, txs, receipts, receivedTxs, usedGas, mining, validatorBytes)
+	validatorBytes, err := rlp.EncodeToBytes(validators)
+	if err != nil {
+		return fmt.Errorf("commitSpan: encode validators: %w", err)
+	}
+	return c.contractClient.CommitSpan(validatorSet, val, statedb, header, cx, txs, receipts, receivedTxs, usedGas, mining, validatorBytes)
 }
 
 // Delay returns the remaining time the miner has to apply transactions to the
@@ -2020,14 +2030,46 @@ func (c *Clique) IsInturn(chain consensus.ChainHeaderReader, header *types.Heade
 	return snap.inturn(number, signer)
 }
 
-// selectNextValidatorSet uses weighted-random selection over eligible validators
-// seeded by the seed block hash to produce a validator list for the next span.
-func (c *Clique) selectNextValidatorSet(parent *types.Header, seedBlock *types.Header) ([]ctypes.Validator, error) {
+// spanSeedHeader returns the block at parent.Number-5, whose hash seeds the next
+// validator-set selection, found by following ParentHash on parent's own branch.
+// Looking it up by number would read the node's current canonical chain instead,
+// which is still the old branch while a reorg of more than 5 blocks is being
+// imported: nodes would then derive different validator sets for the same block
+// and split. On the canonical chain both lookups return the same header, so
+// blocks already in the chain keep their validator sets.
+func spanSeedHeader(chain consensus.ChainHeaderReader, parent *types.Header) (*types.Header, error) {
+	// The seed block is parent.Number-5; refuse heights where that underflows.
+	if parent.Number.Uint64() < 5 {
+		return nil, fmt.Errorf("span seed: parent %d has no block at -5", parent.Number.Uint64())
+	}
+	header := parent
+	// Step back 5 parents: parent.Number-5 on this branch.
+	for range 5 {
+		header = chain.GetHeader(header.ParentHash, header.Number.Uint64()-1)
+		if header == nil {
+			return nil, consensus.ErrUnknownAncestor
+		}
+	}
+	return header, nil
+}
+
+// selectNextValidatorSet uses weighted-random selection over the eligible
+// validators the validator-set contract holds at parent, seeded by the seed
+// block hash, to produce a validator list for the next span.
+func (c *Clique) selectNextValidatorSet(validatorSet common.Address, parent *types.Header, seedBlock *types.Header) ([]ctypes.Validator, error) {
 	selectedProducers := make([]ctypes.Validator, 0)
 	seedBytes := ToBytes32(seedBlock.Hash().Bytes()[:32])
 	seed := int64(binary.BigEndian.Uint64(seedBytes[:]))
 	r := rand.New(rand.NewSource(seed))
-	newValidators, _ := c.contractClient.GetEligibleValidators(parent.Hash(), parent.Number.Uint64())
+	newValidators, err := c.contractClient.GetEligibleValidators(validatorSet, parent.Hash(), parent.Number.Uint64())
+	if err != nil {
+		return nil, fmt.Errorf("getEligibleValidators: %w", err)
+	}
+	// An empty list has nothing to pick from: newValidators[index] below
+	// would index out of range.
+	if len(newValidators) == 0 {
+		return nil, errNoEligibleValidators
+	}
 	votingPower := make([]uint64, len(newValidators))
 	for idx, validator := range newValidators {
 		votingPower[idx] = uint64(validator.VotingPower)
@@ -2116,13 +2158,15 @@ func (c *Clique) spanExtra(header *types.Header) ([]byte, error) {
 		systemContracts *ctypes.SystemContracts
 		err             error
 	)
-	// The client reads the validator-set contract in force at the header; on
-	// a node that has only verified so far nothing has told it which one.
-	c.contractClient.SetBKCValidatorAddress(c.getValidatorContract(header))
+	// Read the validator-set contract in force at this header. The address
+	// goes with the call: the engine works on more than one block at a time
+	// (import, mining, header checks, traces of old blocks), so it cannot be
+	// state the client keeps between calls.
+	validatorSet := c.getValidatorContract(header)
 	if c.config.IsBasel(header.Number) {
-		newValidators, systemContracts, err = c.contractClient.GetCurrentValidatorsWithSuperNode(header.ParentHash, next)
+		newValidators, systemContracts, err = c.contractClient.GetCurrentValidatorsWithSuperNode(validatorSet, header.ParentHash, next)
 	} else {
-		newValidators, systemContracts, err = c.contractClient.GetCurrentValidators(header.ParentHash, next)
+		newValidators, systemContracts, err = c.contractClient.GetCurrentValidators(validatorSet, header.ParentHash, next)
 	}
 	if err != nil {
 		return nil, err

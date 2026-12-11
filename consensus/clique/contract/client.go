@@ -34,7 +34,6 @@ type ContractClient struct {
 	slashManagerABI        abi.ABI
 	validatorSetABI        abi.ABI
 	stakeManagerStorageABI abi.ABI
-	bkcValidatorSet        common.Address
 	config                 *params.ChainConfig
 	signer                 types.Signer
 	val                    common.Address
@@ -72,10 +71,6 @@ func New(config *params.ChainConfig, ethAPI EthAPI) (*ContractClient, error) {
 
 func (cc *ContractClient) SetSigner(signer types.Signer) {
 	cc.signer = signer
-}
-
-func (cc *ContractClient) SetBKCValidatorAddress(addr common.Address) {
-	cc.bkcValidatorSet = addr
 }
 
 func (cc *ContractClient) Inject(val common.Address, signTxFn ctypes.SignerTxFn) {
@@ -164,7 +159,7 @@ func (cc *ContractClient) GetKKUB(ctx context.Context, header *types.Header, sta
 	return ret0, nil
 }
 
-func (cc *ContractClient) GetStakeManagerStorage(ctx context.Context, header *types.Header) (common.Address, error) {
+func (cc *ContractClient) GetStakeManagerStorage(ctx context.Context, header *types.Header, validatorSet common.Address) (common.Address, error) {
 	blockNr := rpc.BlockNumberOrHashWithHash(header.ParentHash, false)
 	method := "stakeManagerStorage"
 	data, err := cc.validatorSetABI.Pack(method)
@@ -174,7 +169,7 @@ func (cc *ContractClient) GetStakeManagerStorage(ctx context.Context, header *ty
 	}
 
 	msgData := (hexutil.Bytes)(data)
-	toAddress := cc.bkcValidatorSet
+	toAddress := validatorSet
 	gas := (hexutil.Uint64)(uint64(math.MaxUint64 / 2))
 	result, err := cc.ethAPI.Call(ctx, ethapi.TransactionArgs{
 		Gas:  &gas,
@@ -207,7 +202,7 @@ func (cc *ContractClient) Slash(contract common.Address, spoiledVal common.Addre
 	return cc.applyTransaction(msg, state, header, cx, txs, receipts, receivedTxs, usedGas, mining)
 }
 
-func (cc *ContractClient) GetCurrentSpan(ctx context.Context, header *types.Header) (*big.Int, error) {
+func (cc *ContractClient) GetCurrentSpan(ctx context.Context, header *types.Header, validatorSet common.Address) (*big.Int, error) {
 	blockNr := rpc.BlockNumberOrHashWithHash(header.ParentHash, false)
 	method := "currentSpanNumber"
 	data, err := cc.validatorSetABI.Pack(method)
@@ -217,7 +212,7 @@ func (cc *ContractClient) GetCurrentSpan(ctx context.Context, header *types.Head
 	}
 
 	msgData := (hexutil.Bytes)(data)
-	toAddress := cc.bkcValidatorSet
+	toAddress := validatorSet
 	gas := (hexutil.Uint64)(uint64(math.MaxUint64 / 2))
 	result, err := cc.ethAPI.Call(ctx, ethapi.TransactionArgs{
 		Gas:  &gas,
@@ -263,7 +258,7 @@ func (cc *ContractClient) InitialSuperNode(contract common.Address, validatorId 
 	return cc.applyTransaction(msg, state, header, chain, txs, receipts, receivedTxs, usedGas, mining)
 }
 
-func (cc *ContractClient) CommitSpan(val common.Address, state *state.StateDB, header *types.Header, chain ctypes.ChainContext,
+func (cc *ContractClient) CommitSpan(validatorSet common.Address, val common.Address, state *state.StateDB, header *types.Header, chain ctypes.ChainContext,
 	txs *[]*types.Transaction, receipts *[]*types.Receipt, receivedTxs *[]*types.Transaction, usedGas *uint64, mining bool, validatorBytes []byte) error {
 	method := "commitSpan"
 	data, err := cc.validatorSetABI.Pack(method,
@@ -273,8 +268,7 @@ func (cc *ContractClient) CommitSpan(val common.Address, state *state.StateDB, h
 		log.Error("Unable to pack tx for commitSpan", "error", err)
 		return err
 	}
-	validatorContract := cc.bkcValidatorSet
-	msg := getSystemMessage(header.Coinbase, validatorContract, data, common.Big0)
+	msg := getSystemMessage(header.Coinbase, validatorSet, data, common.Big0)
 	return cc.applyTransaction(msg, state, header, chain, txs, receipts, receivedTxs, usedGas, mining)
 }
 
@@ -313,7 +307,7 @@ func (cc *ContractClient) IsSlashed(contract common.Address, chain consensus.Cha
 	return out, nil
 }
 
-func (cc *ContractClient) GetCurrentValidators(headerHash common.Hash, blockNumber *big.Int) ([]*ctypes.Validator, *ctypes.SystemContracts, error) {
+func (cc *ContractClient) GetCurrentValidators(validatorSet common.Address, headerHash common.Hash, blockNumber *big.Int) ([]*ctypes.Validator, *ctypes.SystemContracts, error) {
 	blockNr := rpc.BlockNumberOrHashWithHash(headerHash, false)
 	method := "getValidators"
 
@@ -330,7 +324,7 @@ func (cc *ContractClient) GetCurrentValidators(headerHash common.Hash, blockNumb
 	}
 
 	msgData := (hexutil.Bytes)(data)
-	toAddress := cc.bkcValidatorSet
+	toAddress := validatorSet
 	gas := (hexutil.Uint64)(uint64(math.MaxUint64 / 2))
 	result, err := cc.ethAPI.Call(ctx, ethapi.TransactionArgs{
 		Gas:  &gas,
@@ -371,7 +365,7 @@ func (cc *ContractClient) GetCurrentValidators(headerHash common.Hash, blockNumb
 	return valz, ca, nil
 }
 
-func (cc *ContractClient) GetCurrentValidatorsWithSuperNode(headerHash common.Hash, blockNumber *big.Int) ([]*ctypes.Validator, *ctypes.SystemContracts, error) {
+func (cc *ContractClient) GetCurrentValidatorsWithSuperNode(validatorSet common.Address, headerHash common.Hash, blockNumber *big.Int) ([]*ctypes.Validator, *ctypes.SystemContracts, error) {
 	blockNr := rpc.BlockNumberOrHashWithHash(headerHash, false)
 	method := "getValidators"
 
@@ -388,7 +382,7 @@ func (cc *ContractClient) GetCurrentValidatorsWithSuperNode(headerHash common.Ha
 	}
 
 	msgData := (hexutil.Bytes)(data)
-	toAddress := cc.bkcValidatorSet
+	toAddress := validatorSet
 	gas := (hexutil.Uint64)(uint64(math.MaxUint64 / 2))
 	result, err := cc.ethAPI.Call(ctx, ethapi.TransactionArgs{
 		Gas:  &gas,
@@ -445,7 +439,7 @@ func (cc *ContractClient) GetCurrentValidatorsWithSuperNode(headerHash common.Ha
 	}
 
 	msgData = (hexutil.Bytes)(data)
-	toAddress = cc.bkcValidatorSet
+	toAddress = validatorSet
 	gas = (hexutil.Uint64)(uint64(math.MaxUint64 / 2))
 	result, err = cc.ethAPI.Call(ctx, ethapi.TransactionArgs{
 		Gas:  &gas,
@@ -492,7 +486,7 @@ func (cc *ContractClient) GetCurrentValidatorsWithSuperNode(headerHash common.Ha
 	return valz, ca, nil
 }
 
-func (cc *ContractClient) GetEligibleValidators(headerHash common.Hash, blockNumber uint64) ([]*ctypes.Validator, error) {
+func (cc *ContractClient) GetEligibleValidators(validatorSet common.Address, headerHash common.Hash, blockNumber uint64) ([]*ctypes.Validator, error) {
 	blockNr := rpc.BlockNumberOrHashWithHash(headerHash, false)
 	method := "getEligibleValidators"
 
@@ -506,7 +500,7 @@ func (cc *ContractClient) GetEligibleValidators(headerHash common.Hash, blockNum
 	}
 
 	msgData := (hexutil.Bytes)(data)
-	toAddress := cc.bkcValidatorSet
+	toAddress := validatorSet
 	gas := (hexutil.Uint64)(uint64(math.MaxUint64 / 2))
 	result, err := cc.ethAPI.Call(ctx, ethapi.TransactionArgs{
 		Gas:  &gas,

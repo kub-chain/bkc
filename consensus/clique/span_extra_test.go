@@ -91,11 +91,10 @@ func newSpanExtraFixture(basel bool) spanExtraFixture {
 // fixture's header at its parent, through the getter the fork selects.
 func (f spanExtraFixture) expectRead(client *mock.MockContractClient, vals []*ctypes.Validator, sc *ctypes.SystemContracts, err error) *gomock.Call {
 	next := new(big.Int).Add(f.header.Number, common.Big1)
-	client.EXPECT().SetBKCValidatorAddress(f.config.Clique.ValidatorContract)
 	if f.config.BaselBlock != nil {
-		return client.EXPECT().GetCurrentValidatorsWithSuperNode(f.header.ParentHash, next).Return(vals, sc, err)
+		return client.EXPECT().GetCurrentValidatorsWithSuperNode(f.config.Clique.ValidatorContract, f.header.ParentHash, next).Return(vals, sc, err)
 	}
-	return client.EXPECT().GetCurrentValidators(f.header.ParentHash, next).Return(vals, sc, err)
+	return client.EXPECT().GetCurrentValidators(f.config.Clique.ValidatorContract, f.header.ParentHash, next).Return(vals, sc, err)
 }
 
 // TestVerifySpanExtra checks that a span-boundary header is accepted only when

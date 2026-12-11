@@ -72,7 +72,7 @@ func (c *Clique) zurichUpgradeContext(chain consensus.ChainHeaderReader, header,
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	stakeManagerStorage, err := c.contractClient.GetStakeManagerStorage(ctx, header)
+	stakeManagerStorage, err := c.contractClient.GetStakeManagerStorage(ctx, header, c.getValidatorContract(header))
 	if err != nil {
 		return systemcontracts.UpgradeContext{}, fmt.Errorf("zurich: failed to read StakeManagerStorage at block %d: %w", header.Number, err)
 	}
