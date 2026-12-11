@@ -1194,6 +1194,7 @@ func (c *ChainConfig) CheckConfigForkOrder() error {
 		// BKC hardforks — come after all upstream pre-merge block forks
 		{name: "erawanBlock", block: c.ErawanBlock, optional: true},
 		{name: "chaophrayaBlock", block: c.ChaophrayaBlock, optional: true},
+		{name: "chaophrayaBangkokBlock", block: c.ChaophrayaBangkokBlock, optional: true},
 		{name: "lausanneBlock", block: c.LausanneBlock, optional: true},
 		{name: "baselBlock", block: func() *big.Int {
 			if c.BaselBlock != nil {
@@ -1377,6 +1378,18 @@ func (c *ChainConfig) checkCompatible(newcfg *ChainConfig, headNumber *big.Int, 
 	}
 	if isForkBlockIncompatible(zurichBlock, newZurichBlock, headNumber) {
 		return newBlockCompatError("Zurich fork block", zurichBlock, newZurichBlock)
+	}
+	// Once Basel or Zurich is active, the blocks after it were sealed and
+	// verified with its parameters, so changing them is as incompatible as
+	// moving the fork block: rewind to before the fork.
+	if c.IsBasel(headNumber) && newcfg.IsBasel(headNumber) &&
+		(c.BaselBlock.Period != newcfg.BaselBlock.Period ||
+			c.BaselBlock.SuperNode != newcfg.BaselBlock.SuperNode ||
+			c.BaselBlock.SuperNodeOwner != newcfg.BaselBlock.SuperNodeOwner) {
+		return newBlockCompatError("Basel fork parameters", baselBlock, newBaselBlock)
+	}
+	if c.IsZurich(headNumber) && newcfg.IsZurich(headNumber) && c.ZurichBlock.Period != newcfg.ZurichBlock.Period {
+		return newBlockCompatError("Zurich fork parameters", zurichBlock, newZurichBlock)
 	}
 	if isForkBlockIncompatible(c.MuirGlacierBlock, newcfg.MuirGlacierBlock, headNumber) {
 		return newBlockCompatError("Muir Glacier fork block", c.MuirGlacierBlock, newcfg.MuirGlacierBlock)

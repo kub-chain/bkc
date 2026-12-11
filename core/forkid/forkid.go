@@ -268,6 +268,15 @@ func gatherForks(config *params.ChainConfig, genesis uint64) ([]uint64, []uint64
 			}
 		}
 	}
+	// BKC: Basel and Zurich are config structs, not *big.Int, so the reflection
+	// above skips them. Add Zurich by hand so a node that has not scheduled it is
+	// rejected at the handshake once it passes; erigon's GatherForks does the
+	// same, and both clients must hash the same fork list. Basel stays out on
+	// purpose: it has passed on every BKC network, and adding it now would
+	// change the fork ID of every live node.
+	if config.ZurichBlock != nil && config.ZurichBlock.Block != nil {
+		forksByBlock = append(forksByBlock, config.ZurichBlock.Block.Uint64())
+	}
 	slices.Sort(forksByBlock)
 	slices.Sort(forksByTime)
 
