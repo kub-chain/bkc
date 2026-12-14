@@ -144,6 +144,11 @@ type PoSA interface {
 	// transaction injected by the engine (stake reward, slash, span-commit).
 	IsSystemTransaction(tx *types.Transaction, header *types.Header, chain ChainHeaderReader) (bool, error)
 
+	// IsCoinbaseSystemCall returns true if the given tx is a user transaction of the
+	// block's coinbase calling a function kept for system transactions. A block
+	// carrying one is invalid.
+	IsCoinbaseSystemCall(tx *types.Transaction, header *types.Header, chain ChainHeaderReader) bool
+
 	// IsInturn reports whether the given signer should produce the current header in-turn.
 	IsInturn(chain ChainHeaderReader, header *types.Header, signer common.Address) bool
 }
