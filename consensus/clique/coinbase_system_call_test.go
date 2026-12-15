@@ -17,6 +17,7 @@
 package clique
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"errors"
 	"math/big"
@@ -63,7 +64,6 @@ func TestCoinbaseSystemCall(t *testing.T) {
 		signer = types.LatestSigner(config)
 	)
 	client := mock.NewMockContractClient(gomock.NewController(t))
-	client.EXPECT().SetBKCValidatorAddress(gomock.Any()).AnyTimes()
 	engine := New(config, rawdb.NewMemoryDatabase(), nil, client)
 	snapshot := &Snapshot{Number: 149, Hash: parent.Hash(), SystemContracts: ctypes.SystemContracts{StakeManager: stakeManager}}
 	engine.recents.Add(parent.Hash(), snapshot)
@@ -103,10 +103,27 @@ func TestCoinbaseSystemCall(t *testing.T) {
 		}
 	}
 
-	// Before Zurich the old rule stays: the same transaction is an ordinary one.
-	before := &types.Header{Number: big.NewInt(99), ParentHash: parent.Hash(), Coinbase: coinbase}
-	if engine.IsCoinbaseSystemCall(tests[0].tx, before, chain) {
-		t.Error("before Zurich: got true, want false")
+	// The rule starts at the Zurich block: one block earlier the same
+	// transactions are ordinary ones.
+	for _, tx := range []*types.Transaction{tests[0].tx, auth(key)} {
+		before := &types.Header{Number: big.NewInt(99), ParentHash: parent.Hash(), Coinbase: coinbase}
+		if engine.IsCoinbaseSystemCall(tx, before, chain) {
+			t.Error("block before Zurich: got true, want false")
+		}
+		at := &types.Header{Number: big.NewInt(100), ParentHash: parent.Hash(), Coinbase: coinbase}
+		if !engine.IsCoinbaseSystemCall(tx, at, chain) {
+			t.Error("Zurich block: got false, want true")
+		}
+	}
+
+	// Without the parent snapshot the destination cannot be compared, and the
+	// transaction is reported. Other senders are not affected.
+	orphan := &types.Header{Number: big.NewInt(150), ParentHash: common.Hash{1}, Coinbase: coinbase}
+	if !engine.IsCoinbaseSystemCall(tests[0].tx, orphan, chain) {
+		t.Error("no snapshot: got false, want true")
+	}
+	if engine.IsCoinbaseSystemCall(tests[4].tx, orphan, chain) {
+		t.Error("no snapshot, other sender: got true, want false")
 	}
 
 	// Finalize turns the block down before it runs any system transaction.
@@ -121,5 +138,11 @@ func TestCoinbaseSystemCall(t *testing.T) {
 	err = engine.Finalize(chain, header, statedb, &types.Body{}, nil, nil)
 	if !errors.Is(err, errCoinbaseDelegated) {
 		t.Fatalf("finalize: got %v, want %v", err, errCoinbaseDelegated)
+	}
+
+	// The sealer does not build a block on it.
+	_, _, err = engine.FinalizeAndAssemble(context.Background(), chain, header, statedb, &types.Body{}, nil)
+	if !errors.Is(err, errCoinbaseDelegated) {
+		t.Fatalf("finalize and assemble: got %v, want %v", err, errCoinbaseDelegated)
 	}
 }

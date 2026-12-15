@@ -1160,12 +1160,12 @@ func (miner *Miner) makeEnv(parent *types.Header, header *types.Header, coinbase
 func (miner *Miner) commitTransaction(ctx context.Context, env *environment, tx *types.Transaction) (err error) {
 	_, _, spanEnd := telemetry.StartSpan(ctx, "miner.commitTransaction")
 	defer spanEnd(&err)
-	if tx.Type() == types.BlobTxType {
-		return miner.commitBlobTransaction(env, tx)
-	}
 	// Leave out what would make the block invalid for every other node.
 	if posa, ok := miner.engine.(consensus.PoSA); ok && posa.IsCoinbaseSystemCall(tx, env.header, miner.chain) {
 		return errCoinbaseSystemCall
+	}
+	if tx.Type() == types.BlobTxType {
+		return miner.commitBlobTransaction(env, tx)
 	}
 	receipt, err := miner.applyTransaction(env, tx)
 	if err != nil {

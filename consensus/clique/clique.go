@@ -351,17 +351,14 @@ var (
 	selInitKIP1559      = [4]byte{0xc4, 0x2f, 0x69, 0xb0} // initKIP1559(uint256,uint256,uint256,uint16,uint256,uint256)
 )
 
-// IsCoinbaseSystemCall implements consensus.PoSA. From Zurich it reports a user
-// transaction (one IsSystemTransaction turned down) sent by the block's coinbase
-// that calls distributeReward, initialSuperNode or initKIP1559 on StakeManager.
-// The contract lets the coinbase call these at any gas price, so without this
-// rule a validator can run them outside the system transactions of its block.
-// A block with such a transaction is invalid, and the miner leaves it out.
-//
-// An EIP-7702 delegation would let code at the coinbase make the same calls
-// from a transaction that names neither. So a transaction carrying an
-// authorization signed by the coinbase is reported too, and Finalize rejects a
-// block whose coinbase has code: no delegation before the block, none set in it.
+// IsCoinbaseSystemCall implements consensus.PoSA. From Zurich, a user
+// transaction may not be sent by the block's coinbase to StakeManager calling
+// distributeReward, initialSuperNode or initKIP1559, and may not carry an
+// EIP-7702 authorization signed by the coinbase; the coinbase of a Zurich block
+// must have no code, which Finalize checks. These functions are reserved for
+// the block's system transactions. A block breaking the rule is invalid, and
+// the miner leaves such a transaction out. A transaction that cannot be checked
+// because the parent snapshot is missing is reported as well.
 func (c *Clique) IsCoinbaseSystemCall(tx *types.Transaction, header *types.Header, chain consensus.ChainHeaderReader) bool {
 	if !c.config.IsZurich(header.Number) {
 		return false
@@ -380,12 +377,12 @@ func (c *Clique) IsCoinbaseSystemCall(tx *types.Transaction, header *types.Heade
 	default:
 		return false
 	}
-	snap, err := c.snapshot(chain, header.Number.Uint64()-1, header.ParentHash, nil)
-	if err != nil || *to != snap.SystemContracts.StakeManager {
+	sender, err := types.Sender(types.LatestSigner(c.config), tx)
+	if err != nil || sender != header.Coinbase {
 		return false
 	}
-	sender, err := types.Sender(types.LatestSigner(c.config), tx)
-	return err == nil && sender == header.Coinbase
+	snap, err := c.snapshot(chain, header.Number.Uint64()-1, header.ParentHash, nil)
+	return err != nil || *to == snap.SystemContracts.StakeManager
 }
 
 // Author implements consensus.Engine, returning the Ethereum address recovered
