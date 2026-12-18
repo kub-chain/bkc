@@ -255,6 +255,29 @@ func (ps *peerSet) peerWithHighestTD() *eth.Peer {
 	return bestPeer
 }
 
+// peersByTD returns the known peers, heaviest announced total difficulty first.
+func (ps *peerSet) peersByTD() []*eth.Peer {
+	ps.lock.RLock()
+	defer ps.lock.RUnlock()
+
+	type weighed struct {
+		peer *eth.Peer
+		td   *big.Int
+	}
+	list := make([]weighed, 0, len(ps.peers))
+	for _, p := range ps.peers {
+		_, td := p.Head()
+		list = append(list, weighed{p.Peer, td})
+	}
+	slices.SortStableFunc(list, func(a, b weighed) int { return b.td.Cmp(a.td) })
+
+	peers := make([]*eth.Peer, len(list))
+	for i, w := range list {
+		peers[i] = w.peer
+	}
+	return peers
+}
+
 // close disconnects all peers.
 func (ps *peerSet) close() {
 	ps.lock.Lock()

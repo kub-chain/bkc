@@ -17,14 +17,20 @@
 package eth
 
 import (
+	"errors"
 	"math/big"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus/ethash"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/eth/protocols/eth"
+	"github.com/ethereum/go-ethereum/p2p"
+	"github.com/ethereum/go-ethereum/p2p/enode"
 	"github.com/ethereum/go-ethereum/params"
 )
 
@@ -34,7 +40,8 @@ import (
 func TestCheckHead(t *testing.T) {
 	// The fake ethash accepts any seal.
 	gspec := &core.Genesis{Config: params.TestChainConfig, Difficulty: big.NewInt(1)}
-	chain, err := core.NewBlockChain(rawdb.NewMemoryDatabase(), gspec, ethash.NewFaker(), nil)
+	db := rawdb.NewMemoryDatabase()
+	chain, err := core.NewBlockChain(db, gspec, ethash.NewFaker(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,7 +50,7 @@ func TestCheckHead(t *testing.T) {
 	if _, err := chain.InsertChain(blocks); err != nil {
 		t.Fatal(err)
 	}
-	cs := &chainSyncer{handler: &handler{chain: chain}}
+	cs := &chainSyncer{handler: &handler{chain: chain, database: db}}
 
 	// The block after the local head: its parent is known.
 	head := chain.CurrentBlock()
@@ -56,26 +63,234 @@ func TestCheckHead(t *testing.T) {
 	}
 	next.Difficulty = chain.Engine().CalcDifficulty(chain, next.Time, head)
 	exact := new(big.Int).Add(chain.GetTd(head.Hash(), head.Number.Uint64()), next.Difficulty)
-	if err := cs.checkHead(next, exact); err != nil {
-		t.Errorf("exact td rejected: %v", err)
+	if target, err := cs.checkHead(nil, next, exact, false); err != nil || target != next {
+		t.Errorf("exact td: have target %v err %v, want the head", target, err)
 	}
-	if err := cs.checkHead(next, new(big.Int).Add(exact, common.Big1)); err == nil {
+	if _, err := cs.checkHead(nil, next, new(big.Int).Add(exact, common.Big1), false); err == nil {
 		t.Error("td above the parent's plus the head's difficulty accepted")
 	}
 	// The weight adds up, but the header itself is invalid.
 	bad := types.CopyHeader(next)
 	bad.Difficulty = new(big.Int).Add(next.Difficulty, common.Big1)
-	if err := cs.checkHead(bad, new(big.Int).Add(exact, common.Big1)); err == nil {
+	if _, err := cs.checkHead(nil, bad, new(big.Int).Add(exact, common.Big1), false); err == nil {
 		t.Error("invalid head accepted")
 	}
 
 	// A head whose parent is unknown: at most 2 per block over genesis.
 	far := &types.Header{ParentHash: common.Hash{0x01}, Number: big.NewInt(1000), Difficulty: big.NewInt(2)}
 	limit := big.NewInt(1 + 2*1000)
-	if err := cs.checkHead(far, limit); err != nil {
-		t.Errorf("td at the limit rejected: %v", err)
+	if _, err := cs.checkHead(newFakeSource("unlinked", far), far, limit, false); err == nil {
+		t.Error("head with a parent not on the local chain accepted")
 	}
-	if err := cs.checkHead(far, new(big.Int).Add(limit, common.Big1)); err == nil {
+	if _, err := cs.checkHead(nil, far, new(big.Int).Add(limit, common.Big1), false); err == nil {
 		t.Error("td above what 1000 blocks can weigh accepted")
+	}
+}
+
+// fakeSource serves headers out of a fixed set, like a peer would.
+type fakeSource struct {
+	id      string
+	headers map[common.Hash]*types.Header
+}
+
+func newFakeSource(id string, headers ...*types.Header) *fakeSource {
+	s := &fakeSource{id: id, headers: make(map[common.Hash]*types.Header)}
+	for _, h := range headers {
+		s.headers[h.Hash()] = h
+	}
+	return s
+}
+
+func (s *fakeSource) ID() string { return s.id }
+
+func (s *fakeSource) ancestors(hash common.Hash, amount int) ([]*types.Header, error) {
+	var out []*types.Header
+	for h, ok := s.headers[hash]; ok && len(out) < amount; h, ok = s.headers[h.ParentHash] {
+		out = append(out, h)
+	}
+	return out, nil
+}
+
+// TestCheckHeadUnknownParent checks that a head whose parent the node lacks
+// becomes a sync target only once it is tied to the local chain by headers the
+// announcing peer links down to it and that verify, and that a head too far
+// ahead for that is taken only from a trusted peer.
+func TestCheckHeadUnknownParent(t *testing.T) {
+	gspec := &core.Genesis{Config: params.TestChainConfig, Difficulty: big.NewInt(1)}
+	db := rawdb.NewMemoryDatabase()
+	chain, err := core.NewBlockChain(db, gspec, ethash.NewFaker(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer chain.Stop()
+
+	// The remote chain is longer than maxHeadVerifyGap; the node has its first 4.
+	_, blocks, _ := core.GenerateChainWithGenesis(gspec, ethash.NewFaker(), maxHeadVerifyGap+100, nil)
+	if _, err := chain.InsertChain(blocks[:4]); err != nil {
+		t.Fatal(err)
+	}
+	cs := &chainSyncer{handler: &handler{chain: chain, database: db}}
+
+	remote := make([]*types.Header, len(blocks))
+	for i, b := range blocks {
+		remote[i] = b.Header()
+	}
+	localTd := new(big.Int).Set(chain.GetTd(chain.CurrentBlock().Hash(), chain.CurrentBlock().Number.Uint64()))
+	src := newFakeSource("src", remote...)
+
+	// A head within reach: remote block 40, linked and verified through the
+	// announcing peer, is the target itself.
+	near := remote[39]
+	td := weigh(localTd, remote[4:40])
+	if target, err := cs.checkUnlinkedHead(src, near, td, false); err != nil || target != near {
+		t.Errorf("real head: have target %v err %v, want the head", target, err)
+	}
+	if _, err := cs.checkUnlinkedHead(src, near, new(big.Int).Add(td, common.Big1), false); err == nil {
+		t.Error("real head with an inflated td accepted")
+	}
+
+	// A head with a parent not on the local chain: the peer cannot link it.
+	unlinked := types.CopyHeader(near)
+	unlinked.ParentHash = common.Hash{0x01}
+	if _, err := cs.checkUnlinkedHead(newFakeSource("unlinked", unlinked), unlinked, td, false); err == nil {
+		t.Error("head with a parent not on the local chain accepted")
+	}
+
+	// A chain that links, but whose headers do not verify.
+	invalid := make([]*types.Header, len(remote))
+	for i, h := range remote {
+		invalid[i] = types.CopyHeader(h)
+	}
+	invalid[20].Difficulty = new(big.Int).Add(invalid[20].Difficulty, common.Big1)
+	for i := 21; i < len(invalid); i++ {
+		invalid[i].ParentHash = invalid[i-1].Hash()
+	}
+	if _, err := cs.checkUnlinkedHead(newFakeSource("invalid", invalid...), invalid[39], weigh(localTd, invalid[4:40]), false); err == nil {
+		t.Error("linked chain with an invalid header accepted")
+	}
+
+	// A peer that serves ancestors which do not link.
+	broken := newFakeSource("broken", remote...)
+	delete(broken.headers, remote[30].Hash())
+	broken.headers[remote[30].Hash()] = remote[29]
+	if _, err := cs.checkUnlinkedHead(broken, near, td, false); err == nil {
+		t.Error("head over a broken link accepted")
+	}
+
+	// A head too far ahead to link is the target if a trusted peer announced
+	// it, and refused, without pulling headers, if an untrusted one did.
+	head := remote[len(remote)-1]
+	headTd := weigh(localTd, remote[4:])
+	if target, err := cs.checkUnlinkedHead(src, head, headTd, true); err != nil || target != head {
+		t.Errorf("far head from a trusted peer: have target %v err %v, want the head", target, err)
+	}
+	if _, err := cs.checkUnlinkedHead(src, head, headTd, false); !errors.Is(err, errUntrustedFarHead) {
+		t.Errorf("far head from an untrusted peer: have err %v, want %v", err, errUntrustedFarHead)
+	}
+	farUnlinked := &types.Header{ParentHash: common.Hash{0x02}, Number: big.NewInt(4 + maxHeadVerifyGap + 1), Difficulty: big.NewInt(2)}
+	if _, err := cs.checkUnlinkedHead(newFakeSource("unlinked", farUnlinked), farUnlinked, big.NewInt(1000), false); !errors.Is(err, errUntrustedFarHead) {
+		t.Errorf("far unlinked head from an untrusted peer: have err %v, want %v", err, errUntrustedFarHead)
+	}
+	// A trusted peer does not lift the checks on a head within reach.
+	if _, err := cs.checkUnlinkedHead(newFakeSource("unlinked", unlinked), unlinked, td, true); err == nil {
+		t.Error("near head with a parent not on the local chain accepted from a trusted peer")
+	}
+}
+
+// TestSyncPassOver checks that a peer passed over stays connected yet is not
+// a sync candidate for syncPenalty.
+func TestSyncPassOver(t *testing.T) {
+	cs := &chainSyncer{handler: &handler{}}
+	cs.passOver("a")
+	if !cs.isPenalized("a") || cs.isPenalized("b") {
+		t.Fatal("pass-over not applied to the right peer")
+	}
+}
+
+// TestSyncPenalty checks that a peer whose head failed its check is passed
+// over for syncPenalty, also after it reconnects under the same ID.
+func TestSyncPenalty(t *testing.T) {
+	cs := &chainSyncer{handler: &handler{}}
+	if cs.isPenalized("a") {
+		t.Fatal("unknown peer penalized")
+	}
+	cs.penalize("a")
+	if !cs.isPenalized("a") || cs.isPenalized("b") {
+		t.Fatal("penalty not applied to the right peer")
+	}
+	cs.penalized["a"] = time.Now().Add(-time.Second)
+	if cs.isPenalized("a") {
+		t.Fatal("expired penalty still applies")
+	}
+}
+
+// TestSyncVouched checks when an untrusted peer's head too far ahead to verify
+// is taken: not while a trusted peer is connected, but with no trusted nodes
+// configured or none of them connected, as before.
+func TestSyncVouched(t *testing.T) {
+	app, net := p2p.MsgPipe()
+	defer app.Close()
+	defer net.Close()
+	peer := eth.NewPeer(eth.ETH69, p2p.NewPeerPipe(enode.ID{1}, "", nil, app), app, nil, nil)
+	defer peer.Close()
+
+	online := true
+	cs := &chainSyncer{handler: &handler{}, trustedOnline: func() bool { return online }}
+	if cs.vouched(peer) {
+		t.Error("untrusted peer vouched for while a trusted peer is connected")
+	}
+	online = false
+	if !cs.vouched(peer) {
+		t.Error("peer not vouched for with no trusted peer connected")
+	}
+	online = true
+	cs.handler.noTrusted = true
+	if !cs.vouched(peer) {
+		t.Error("peer not vouched for without trusted nodes configured")
+	}
+	// Without the hook, an empty peer set has no trusted peer connected.
+	if !(&chainSyncer{handler: &handler{}}).vouched(peer) {
+		t.Error("peer not vouched for with no peers connected")
+	}
+}
+
+// TestSyncTrustedFirst checks that trusted peers are tried before the others,
+// each group keeping its heaviest-first order, and that the order is left as
+// it is without trusted peers.
+func TestSyncTrustedFirst(t *testing.T) {
+	peers := make([]*eth.Peer, 5)
+	for i := range peers {
+		app, net := p2p.MsgPipe()
+		defer app.Close()
+		defer net.Close()
+		peers[i] = eth.NewPeer(eth.ETH69, p2p.NewPeerPipe(enode.ID{byte(i)}, "", nil, app), app, nil, nil)
+		defer peers[i].Close()
+	}
+	ids := func(ps []*eth.Peer) []byte {
+		out := make([]byte, len(ps))
+		for i, p := range ps {
+			out[i] = p.Node().ID()[0]
+		}
+		return out
+	}
+	tests := []struct {
+		trusted []byte
+		want    []byte
+	}{
+		{trusted: nil, want: []byte{0, 1, 2, 3, 4}},
+		{trusted: []byte{3}, want: []byte{3, 0, 1, 2, 4}},
+		{trusted: []byte{4, 1}, want: []byte{1, 4, 0, 2, 3}},
+		{trusted: []byte{0, 1, 2, 3, 4}, want: []byte{0, 1, 2, 3, 4}},
+	}
+	for _, tt := range tests {
+		trusted := make(map[byte]bool)
+		for _, id := range tt.trusted {
+			trusted[id] = true
+		}
+		got := slices.Clone(peers) // heaviest first: 0, 1, 2, 3, 4
+		trustedFirst(got, func(p *eth.Peer) bool { return trusted[p.Node().ID()[0]] })
+		if !slices.Equal(ids(got), tt.want) {
+			t.Errorf("trusted %v: order %v, want %v", tt.trusted, ids(got), tt.want)
+		}
 	}
 }

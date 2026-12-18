@@ -543,6 +543,11 @@ func (srv *Server) setupDialScheduler() {
 	for _, n := range srv.StaticNodes {
 		srv.dialsched.addStatic(n)
 	}
+	// Trusted nodes are dialed too: they are the peers the node prefers to
+	// sync from, and are reached with discovery off as well.
+	for _, n := range srv.TrustedNodes {
+		srv.dialsched.addStatic(n)
+	}
 }
 
 func (srv *Server) MaxInboundConns() int {
