@@ -82,6 +82,7 @@ var (
 	errBlockInterruptedByNewHead  = errors.New("new head arrived while building block")
 	errBlockInterruptedByRecommit = errors.New("recommit interrupt while building block")
 	errBlockInterruptedByTimeout  = errors.New("timeout while building block")
+	errCoinbaseSystemCall         = errors.New("coinbase calls a system function in a user transaction")
 	errUnauthorizedSigner         = errors.New("unauthorized signer")
 )
 
@@ -1159,6 +1160,10 @@ func (miner *Miner) makeEnv(parent *types.Header, header *types.Header, coinbase
 func (miner *Miner) commitTransaction(ctx context.Context, env *environment, tx *types.Transaction) (err error) {
 	_, _, spanEnd := telemetry.StartSpan(ctx, "miner.commitTransaction")
 	defer spanEnd(&err)
+	// Leave out what would make the block invalid for every other node.
+	if posa, ok := miner.engine.(consensus.PoSA); ok && posa.IsCoinbaseSystemCall(tx, env.header, miner.chain) {
+		return errCoinbaseSystemCall
+	}
 	if tx.Type() == types.BlobTxType {
 		return miner.commitBlobTransaction(env, tx)
 	}

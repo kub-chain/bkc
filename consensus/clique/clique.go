@@ -195,6 +195,14 @@ var (
 	// that none of the block's system calls consumed.
 	errUnexpectedSystemTx = errors.New("unexpected system transaction")
 
+	// errCoinbaseSystemCall is returned if a block carries a user transaction of
+	// its coinbase that calls a StakeManager function kept for system transactions.
+	errCoinbaseSystemCall = errors.New("coinbase calls a system function in a user transaction")
+
+	// errCoinbaseDelegated is returned if the coinbase of a block has code, which
+	// for a signer is an EIP-7702 delegation.
+	errCoinbaseDelegated = errors.New("coinbase has code")
+
 	// errMismatchingEIP1559Params is returned if a block's vanity carries KIP-1559
 	// parameters other than the ones StakeManager has at its parent.
 	errMismatchingEIP1559Params = errors.New("mismatching KIP-1559 parameters in extra-data")
@@ -334,6 +342,47 @@ func (c *Clique) IsSystemTransaction(tx *types.Transaction, header *types.Header
 		return false, errors.New("UnAuthorized transaction")
 	}
 	return sender == header.Coinbase, nil
+}
+
+// Selectors of the StakeManager functions guarded by onlyCoinbase alone.
+var (
+	selDistributeReward = [4]byte{0x8f, 0x73, 0xc5, 0xae} // distributeReward()
+	selInitialSuperNode = [4]byte{0x51, 0x5b, 0x5c, 0xff} // initialSuperNode(uint256,address)
+	selInitKIP1559      = [4]byte{0xc4, 0x2f, 0x69, 0xb0} // initKIP1559(uint256,uint256,uint256,uint16,uint256,uint256)
+)
+
+// IsCoinbaseSystemCall implements consensus.PoSA. From Zurich, a user
+// transaction may not be sent by the block's coinbase to StakeManager calling
+// distributeReward, initialSuperNode or initKIP1559, and may not carry an
+// EIP-7702 authorization signed by the coinbase; the coinbase of a Zurich block
+// must have no code, which Finalize checks. These functions are reserved for
+// the block's system transactions. A block breaking the rule is invalid, and
+// the miner leaves such a transaction out. A transaction that cannot be checked
+// because the parent snapshot is missing is reported as well.
+func (c *Clique) IsCoinbaseSystemCall(tx *types.Transaction, header *types.Header, chain consensus.ChainHeaderReader) bool {
+	if !c.config.IsZurich(header.Number) {
+		return false
+	}
+	for _, auth := range tx.SetCodeAuthorizations() {
+		if authority, err := auth.Authority(); err == nil && authority == header.Coinbase {
+			return true
+		}
+	}
+	to, data := tx.To(), tx.Data()
+	if to == nil || len(data) < 4 {
+		return false
+	}
+	switch [4]byte(data[:4]) {
+	case selDistributeReward, selInitialSuperNode, selInitKIP1559:
+	default:
+		return false
+	}
+	sender, err := types.Sender(types.LatestSigner(c.config), tx)
+	if err != nil || sender != header.Coinbase {
+		return false
+	}
+	snap, err := c.snapshot(chain, header.Number.Uint64()-1, header.ParentHash, nil)
+	return err != nil || *to == snap.SystemContracts.StakeManager
 }
 
 // Author implements consensus.Engine, returning the Ethereum address recovered
@@ -1080,7 +1129,14 @@ func (c *Clique) Finalize(chain consensus.ChainHeaderReader, header *types.Heade
 	for _, tx := range body.Transactions {
 		if isSystem, _ := c.IsSystemTransaction(tx, header, chain); isSystem {
 			systemTxs = append(systemTxs, tx)
+		} else if c.IsCoinbaseSystemCall(tx, header, chain) {
+			return fmt.Errorf("%w: %v", errCoinbaseSystemCall, tx.Hash())
 		}
+	}
+	// No transaction above set a delegation, so one found now was there before
+	// the block.
+	if c.config.IsZurich(header.Number) && statedb.GetCodeSize(header.Coinbase) != 0 {
+		return fmt.Errorf("%w: %v", errCoinbaseDelegated, header.Coinbase)
 	}
 
 	// When called from state_processor.Process, usedGas is non-nil and we must
@@ -1177,6 +1233,9 @@ func (c *Clique) FinalizeAndAssemble(ctx context.Context, chain consensus.ChainH
 	// zurichUpgradeContext away from a nil contract client, which Finalize is
 	// already protected from.
 	if chain.Config().IsChaophraya(header.Number) && c.contractClient != nil {
+		if c.config.IsZurich(header.Number) && statedb.GetCodeSize(header.Coinbase) != 0 {
+			return nil, nil, fmt.Errorf("%w: %v", errCoinbaseDelegated, header.Coinbase)
+		}
 		upgradeCtx, err := c.zurichUpgradeContext(chain, header, parent, snap)
 		if err != nil {
 			return nil, nil, err

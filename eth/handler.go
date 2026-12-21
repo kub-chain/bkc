@@ -110,6 +110,7 @@ type handlerConfig struct {
 	BloomCache     uint64                 // Megabytes to alloc for snap sync bloom
 	EventMux       *event.TypeMux         // Legacy event mux, deprecate for `feed`
 	RequiredBlocks map[uint64]common.Hash // Hard coded map of required block hashes for sync challenges
+	NoTrusted      bool                   // Whether no trusted nodes are configured
 }
 
 type handler struct {
@@ -121,6 +122,8 @@ type handler struct {
 	txpool   txPool
 	chain    *core.BlockChain
 	maxPeers int
+
+	noTrusted bool // no trusted nodes are configured: far heads are taken from any peer
 
 	downloader     *downloader.Downloader
 	txFetcher      *fetcher.TxFetcher
@@ -164,6 +167,7 @@ func newHandler(config *handlerConfig) (*handler, error) {
 		peers:          newPeerSet(),
 		txBroadcastKey: newBroadcastChoiceKey(),
 		requiredBlocks: config.RequiredBlocks,
+		noTrusted:      config.NoTrusted,
 		quitSync:       make(chan struct{}),
 		handlerDoneCh:  make(chan struct{}),
 		handlerStartCh: make(chan struct{}),

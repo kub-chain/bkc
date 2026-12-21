@@ -480,6 +480,14 @@ func (beacon *Beacon) IsSystemTransaction(tx *types.Transaction, header *types.H
 	return false, nil
 }
 
+// IsCoinbaseSystemCall implements consensus.PoSA by delegating to the inner engine.
+func (beacon *Beacon) IsCoinbaseSystemCall(tx *types.Transaction, header *types.Header, chain consensus.ChainHeaderReader) bool {
+	if posa, ok := beacon.ethone.(consensus.PoSA); ok {
+		return posa.IsCoinbaseSystemCall(tx, header, chain)
+	}
+	return false
+}
+
 // IsInturn implements consensus.PoSA by delegating to the inner engine.
 func (beacon *Beacon) IsInturn(chain consensus.ChainHeaderReader, header *types.Header, signer common.Address) bool {
 	if posa, ok := beacon.ethone.(consensus.PoSA); ok {
