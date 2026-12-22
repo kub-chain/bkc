@@ -68,9 +68,9 @@ func TestBKCForkOrder(t *testing.T) {
 	}
 }
 
-// TestBKCForkParamsCompatible checks that changing Basel or Zurich parameters
-// once the fork is active needs a rewind to before the fork, and that changing
-// them before activation does not.
+// TestBKCForkParamsCompatible checks that changing Basel or Zurich parameters,
+// or the Clique span, once the fork that uses them is active needs a rewind to
+// before that fork, and that changing them before activation does not.
 func TestBKCForkParamsCompatible(t *testing.T) {
 	for _, tt := range []struct {
 		name   string
@@ -85,6 +85,8 @@ func TestBKCForkParamsCompatible(t *testing.T) {
 		{"Basel super node owner after Basel", func(c *ChainConfig) { c.BaselBlock.SuperNodeOwner = common.Address{9} }, 450, 399},
 		{"Zurich period before Zurich", func(c *ChainConfig) { c.ZurichBlock.Period = 2 }, 499, 0},
 		{"Zurich period after Zurich", func(c *ChainConfig) { c.ZurichBlock.Period = 2 }, 500, 499},
+		{"Clique span before Chaophraya", func(c *ChainConfig) { c.Clique.Span = 100 }, 199, 0},
+		{"Clique span after Chaophraya", func(c *ChainConfig) { c.Clique.Span = 100 }, 200, 199},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			stored, incoming := bkcTestConfig(), bkcTestConfig()

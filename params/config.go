@@ -1391,6 +1391,13 @@ func (c *ChainConfig) checkCompatible(newcfg *ChainConfig, headNumber *big.Int, 
 	if c.IsZurich(headNumber) && newcfg.IsZurich(headNumber) && c.ZurichBlock.Period != newcfg.ZurichBlock.Period {
 		return newBlockCompatError("Zurich fork parameters", zurichBlock, newZurichBlock)
 	}
+	// From Chaophraya on, the span length decides which blocks commit the
+	// next validator set, so changing it is as incompatible as moving the
+	// Chaophraya block.
+	if c.Clique != nil && newcfg.Clique != nil && c.IsChaophraya(headNumber) && newcfg.IsChaophraya(headNumber) &&
+		c.Clique.Span != newcfg.Clique.Span {
+		return newBlockCompatError("Clique span", c.ChaophrayaBlock, newcfg.ChaophrayaBlock)
+	}
 	if isForkBlockIncompatible(c.MuirGlacierBlock, newcfg.MuirGlacierBlock, headNumber) {
 		return newBlockCompatError("Muir Glacier fork block", c.MuirGlacierBlock, newcfg.MuirGlacierBlock)
 	}
