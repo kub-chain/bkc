@@ -1003,3 +1003,43 @@ func TestBlockMemoryExhaustionAttack(t *testing.T) {
 	}
 	verifyImportDone(t, imported)
 }
+
+// Tests that a propagated block without a withdrawals list is relayed and
+// imported with the empty list its header commits to.
+func TestPropagatedBlockWithoutWithdrawals(t *testing.T) {
+	header := &types.Header{
+		ParentHash: genesis.Hash(),
+		Number:     big.NewInt(1),
+		Difficulty: big.NewInt(1),
+		GasLimit:   genesis.GasLimit(),
+		Time:       genesis.Time() + 1,
+	}
+	sealed := types.NewBlock(header, &types.Body{Withdrawals: []*types.Withdrawal{}}, nil, trie.NewStackTrie(nil))
+	stripped := types.NewBlockWithHeader(sealed.Header())
+	stripped.ReceivedAt = time.Now()
+
+	tester := newTester(false)
+	defer tester.fetcher.Stop()
+
+	relayed, imported := make(chan *types.Block, 2), make(chan *types.Block, 1)
+	tester.fetcher.broadcastBlock = func(block *types.Block, propagate bool) { relayed <- block }
+	tester.fetcher.importedHook = func(header *types.Header, block *types.Block) { imported <- block }
+
+	if err := tester.fetcher.Enqueue("valid", stripped); err != nil {
+		t.Fatal(err)
+	}
+	want, _ := rlp.EncodeToBytes(sealed)
+	for name, ch := range map[string]chan *types.Block{"relayed": relayed, "imported": imported} {
+		select {
+		case block := <-ch:
+			if have, _ := rlp.EncodeToBytes(block); !bytes.Equal(want, have) {
+				t.Fatalf("%s block encoding mismatch: have %x, want %x", name, have, want)
+			}
+			if !block.ReceivedAt.Equal(stripped.ReceivedAt) {
+				t.Fatalf("%s block lost its arrival time", name)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("block not %s", name)
+		}
+	}
+}

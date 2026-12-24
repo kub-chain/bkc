@@ -276,3 +276,39 @@ func TestCalcGasLimit(t *testing.T) {
 		}
 	}
 }
+
+// Tests that the withdrawals list has to be present in the body exactly when the
+// header has a withdrawals hash.
+func TestValidateBodyWithdrawals(t *testing.T) {
+	gspec := &Genesis{Config: params.TestChainConfig}
+	chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), gspec, ethash.NewFaker(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer chain.Stop()
+
+	tests := []struct {
+		name            string
+		withdrawalsHash *common.Hash
+		withdrawals     []*types.Withdrawal
+		valid           bool
+	}{
+		{"hash and empty list", &types.EmptyWithdrawalsHash, []*types.Withdrawal{}, true},
+		{"hash and no list", &types.EmptyWithdrawalsHash, nil, false},
+		{"hash and other list", &types.EmptyWithdrawalsHash, []*types.Withdrawal{{Index: 1}}, false},
+		{"no hash and no list", nil, nil, true},
+		{"no hash and empty list", nil, []*types.Withdrawal{}, false},
+	}
+	for _, tt := range tests {
+		block := types.NewBlockWithHeader(&types.Header{
+			ParentHash:      chain.Genesis().Hash(),
+			Number:          big.NewInt(1),
+			UncleHash:       types.EmptyUncleHash,
+			TxHash:          types.EmptyTxsHash,
+			WithdrawalsHash: tt.withdrawalsHash,
+		}).WithBody(types.Body{Withdrawals: tt.withdrawals})
+		if err := chain.validator.ValidateBody(block); (err == nil) != tt.valid {
+			t.Errorf("%s: have error %v, want valid %v", tt.name, err, tt.valid)
+		}
+	}
+}

@@ -775,6 +775,11 @@ func (f *BlockFetcher) importHeaders(peer string, header *types.Header) {
 func (f *BlockFetcher) importBlocks(peer string, block *types.Block) {
 	hash := block.Hash()
 
+	// The encoding allows the withdrawals list to be left out. Fill in the empty
+	// list the header commits to, so the block is relayed and stored complete.
+	if block.Withdrawals() == nil && block.Header().EmptyWithdrawalsHash() {
+		block = block.WithWithdrawals([]*types.Withdrawal{})
+	}
 	log.Debug("Importing propagated block", "peer", peer, "number", block.Number(), "hash", hash)
 	go func() {
 		defer func() { f.done <- hash }()

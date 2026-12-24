@@ -578,13 +578,14 @@ func (q *queue) DeliverBodies(id string, hashes eth.BlockBodyHashes, bodies []et
 			if bodies[index].Withdrawals != nil {
 				return errInvalidBody
 			}
-		} else { // non-nil hash: body must have withdrawals
-			if bodies[index].Withdrawals == nil {
+		} else if bodies[index].Withdrawals == nil {
+			// The encoding allows the list to be left out, and peers may have
+			// stored such a body. That is only complete if the list is empty.
+			if !header.EmptyWithdrawalsHash() {
 				return errInvalidBody
 			}
-			if hashes.WithdrawalRoots[index] != *header.WithdrawalsHash {
-				return errInvalidBody
-			}
+		} else if hashes.WithdrawalRoots[index] != *header.WithdrawalsHash {
+			return errInvalidBody
 		}
 
 		// decode
@@ -604,6 +605,8 @@ func (q *queue) DeliverBodies(id string, hashes eth.BlockBodyHashes, bodies []et
 				return fmt.Errorf("%w: bad withdrawals: %v", errInvalidBody, err)
 			}
 			withdrawalLists = append(withdrawalLists, withdrawals)
+		} else if header.WithdrawalsHash != nil {
+			withdrawalLists = append(withdrawalLists, []*types.Withdrawal{})
 		} else {
 			withdrawalLists = append(withdrawalLists, nil)
 		}
