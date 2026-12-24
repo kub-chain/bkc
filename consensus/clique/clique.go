@@ -559,6 +559,8 @@ func (c *Clique) verifyHeader(chain consensus.ChainHeaderReader, header *types.H
 	}
 	// Clique produces no block access list, and SlotNumber tracks beacon slots:
 	// neither is ever populated on clique, and the seal hash covers neither.
+	// This does not change with Amsterdam: nothing on the clique path computes
+	// the values, so requiring the fields would accept any value in them.
 	if header.BlockAccessListHash != nil {
 		return fmt.Errorf("invalid blockAccessListHash: have %x, expected nil on clique", *header.BlockAccessListHash)
 	}

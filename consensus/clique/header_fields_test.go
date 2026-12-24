@@ -65,13 +65,19 @@ func changeField(t *testing.T, name string, v reflect.Value) {
 // it has to change the seal hash, or make verifyHeader reject the header, so
 // that a new field cannot be left out of both.
 func TestHeaderFieldsSealedOrRejected(t *testing.T) {
+	t.Run("before Amsterdam", func(t *testing.T) { testHeaderFieldsSealedOrRejected(t, nil) })
+	t.Run("from Amsterdam", func(t *testing.T) { testHeaderFieldsSealedOrRejected(t, new(uint64)) })
+}
+
+func testHeaderFieldsSealedOrRejected(t *testing.T, amsterdamTime *uint64) {
 	config := &params.ChainConfig{
-		ChainID:      big.NewInt(25925),
-		LondonBlock:  big.NewInt(0),
-		ShanghaiTime: new(uint64),
-		CancunTime:   new(uint64),
-		PragueTime:   new(uint64),
-		Clique:       &params.CliqueConfig{Period: 3, Epoch: 200, Span: 200},
+		ChainID:       big.NewInt(25925),
+		LondonBlock:   big.NewInt(0),
+		ShanghaiTime:  new(uint64),
+		CancunTime:    new(uint64),
+		PragueTime:    new(uint64),
+		AmsterdamTime: amsterdamTime,
+		Clique:        &params.CliqueConfig{Period: 3, Epoch: 200, Span: 200},
 	}
 	engine := New(config, rawdb.NewMemoryDatabase(), nil, nil)
 	chain := &stubChain{config: config}
@@ -109,5 +115,11 @@ func TestHeaderFieldsSealedOrRejected(t *testing.T) {
 		if err := engine.verifyHeader(chain, header, nil); err == nil || errors.Is(err, consensus.ErrUnknownAncestor) {
 			t.Errorf("%s is neither sealed nor rejected: %v", name, err)
 		}
+	}
+	// Setting both Amsterdam fields together is no way around it.
+	header := newHeader()
+	header.BlockAccessListHash, header.SlotNumber = new(common.Hash), new(uint64)
+	if err := engine.verifyHeader(chain, header, nil); err == nil || errors.Is(err, consensus.ErrUnknownAncestor) {
+		t.Errorf("header with both Amsterdam fields is not rejected: %v", err)
 	}
 }
