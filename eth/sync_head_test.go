@@ -294,3 +294,32 @@ func TestSyncTrustedFirst(t *testing.T) {
 		}
 	}
 }
+
+// TestStrictTip checks where a run of headers is cut: at the last one accepted
+// by strict that links to the first, keeping the ones below it in any form.
+func TestStrictTip(t *testing.T) {
+	loose := make(map[common.Hash]bool)
+	run := func(forms string) []*types.Header {
+		var out []*types.Header
+		for i, f := range forms {
+			h := &types.Header{Number: big.NewInt(int64(i + 10)), Difficulty: big.NewInt(2), Extra: []byte(forms)}
+			if i > 0 {
+				h.ParentHash = out[i-1].Hash()
+			}
+			loose[h.Hash()] = f == 'l'
+			out = append(out, h)
+		}
+		return out
+	}
+	strict := func(h *types.Header) bool { return !loose[h.Hash()] }
+	for forms, want := range map[string]int{"": 0, "s": 1, "l": 0, "ls": 2, "sl": 1, "lls": 3, "lsl": 2, "ll": 0, "slsl": 3} {
+		if have := len(strictTip(run(forms), strict)); have != want {
+			t.Errorf("%q: kept %d headers, want %d", forms, have, want)
+		}
+	}
+	// A header that does not link to the one below it does not count.
+	unlinked := append(run("l"), run("ss")[1])
+	if have := len(strictTip(unlinked, strict)); have != 0 {
+		t.Errorf("unlinked: kept %d headers, want 0", have)
+	}
+}

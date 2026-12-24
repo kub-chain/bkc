@@ -23,8 +23,10 @@ import (
 	"sort"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/consensus/ethash"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/rawdb"
@@ -378,5 +380,65 @@ func TestSelectBroadcastPeers(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// longExtraEngine is a fake ethash that leaves room for a seal in the extra-data.
+type longExtraEngine struct{ *ethash.Ethash }
+
+func (longExtraEngine) VerifyHeader(consensus.ChainHeaderReader, *types.Header) error { return nil }
+
+// TestNewBlockStrictSeal checks that a block from a peer is imported only with
+// its seal in strict form, or once the chain has been built on it.
+func TestNewBlockStrictSeal(t *testing.T) {
+	config := *params.TestChainConfig
+	config.Clique = &params.CliqueConfig{Period: 1, Epoch: 30000}
+	gspec := &core.Genesis{Config: &config, Difficulty: big.NewInt(1), ExtraData: make([]byte, 32+20+65)}
+	engine := longExtraEngine{ethash.NewFullFaker()}
+
+	makeChain := func(s byte) []*types.Block {
+		_, blocks, _ := core.GenerateChainWithGenesis(gspec, engine, 2, func(i int, b *core.BlockGen) {
+			extra := make([]byte, 32+65)
+			if i == 0 {
+				extra[32+32] = s
+			}
+			b.SetExtra(extra)
+		})
+		return blocks
+	}
+	strict, loose := makeChain(0x01), makeChain(0xf0)
+
+	db := rawdb.NewMemoryDatabase()
+	chain, err := core.NewBlockChain(db, gspec, engine, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer chain.Stop()
+	h, err := newHandler(&handlerConfig{Database: db, Chain: chain, TxPool: newTestTxPool(), Network: 1, Sync: ethconfig.FullSync})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Start(1000)
+	defer h.Stop()
+
+	has := func(b *types.Block) bool { return chain.HasBlock(b.Hash(), b.NumberU64()) }
+	h.blockFetcher.Enqueue("peer", loose[0])
+	h.blockFetcher.Enqueue("peer", strict[0])
+	for i := 0; i < 100 && !has(strict[0]); i++ {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !has(strict[0]) {
+		t.Fatal("block with a strict seal not imported")
+	}
+	time.Sleep(100 * time.Millisecond)
+	if has(loose[0]) {
+		t.Fatal("block without a strict seal imported")
+	}
+	h.blockFetcher.Enqueue("peer", loose[1])
+	for i := 0; i < 100 && !has(loose[1]); i++ {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if head := chain.CurrentBlock().Hash(); head != loose[1].Hash() {
+		t.Fatalf("head %x, want the block built on the one without a strict seal", head)
 	}
 }

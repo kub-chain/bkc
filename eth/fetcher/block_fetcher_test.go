@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"errors"
 	"math/big"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1002,4 +1003,91 @@ func TestBlockMemoryExhaustionAttack(t *testing.T) {
 		verifyImportEvent(t, imported, true)
 	}
 	verifyImportDone(t, imported)
+}
+
+// Tests that a held block, sent in full or announced, is neither relayed nor
+// imported before a block built on it arrives, and that both are then, the held
+// ones first.
+func TestHeldBlock(t *testing.T) {
+	// Oldest first: a and b are to be held, c is built on them.
+	hashes, blocks := makeChain(3, 0, genesis)
+	a, b, c := blocks[hashes[2]], blocks[hashes[1]], blocks[hashes[0]]
+
+	for _, announced := range []bool{false, true} {
+		var (
+			lock    sync.Mutex
+			relayed []common.Hash
+			invalid atomic.Bool
+		)
+		tester := &fetcherTester{
+			hashes:  []common.Hash{genesis.Hash()},
+			headers: map[common.Hash]*types.Header{genesis.Hash(): genesis.Header()},
+			blocks:  map[common.Hash]*types.Block{genesis.Hash(): genesis},
+			drops:   make(map[string]bool),
+		}
+		tester.fetcher = NewBlockFetcher(false, tester.getHeader, tester.getBlock, tester.verifyHeader, func(block *types.Block, propagate bool) {
+			if propagate {
+				lock.Lock()
+				relayed = append(relayed, block.Hash())
+				lock.Unlock()
+			}
+		}, tester.chainHeight, tester.insertHeaders, tester.insertChain, tester.dropPeer)
+		tester.fetcher.HoldBlocks(func(h *types.Header) bool { return h.Hash() != c.Hash() }, func(headers []*types.Header) error {
+			parent := genesis.Hash()
+			for _, h := range headers {
+				if h.ParentHash != parent {
+					t.Error("headers do not link to the chain")
+				}
+				parent = h.Hash()
+			}
+			if invalid.Load() {
+				return errors.New("invalid")
+			}
+			return nil
+		})
+		tester.fetcher.Start()
+
+		send := func(peer string, block *types.Block) {
+			if announced {
+				tester.fetcher.Notify(peer, block.Hash(), block.NumberU64(), time.Now().Add(-arriveTimeout), tester.makeHeaderFetcher(peer, blocks, -gatherSlack), tester.makeBodyFetcher(peer, blocks, 0))
+			} else {
+				tester.fetcher.Enqueue(peer, block)
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+		check := func(what string, height uint64, want ...common.Hash) {
+			t.Helper()
+			if have := tester.chainHeight(); have != height {
+				t.Errorf("announced %v, %s: height %d, want %d", announced, what, have, height)
+			}
+			lock.Lock()
+			defer lock.Unlock()
+			if !slices.Equal(relayed, want) {
+				t.Errorf("announced %v, %s: relayed %x, want %x", announced, what, relayed, want)
+			}
+		}
+		send("peer", a)
+		send("other", a)
+		check("one held", 0)
+
+		// An invalid one is not held, and its sender is dropped.
+		invalid.Store(true)
+		send("bad", b)
+		invalid.Store(false)
+		send("peer", c)
+		check("link missing", 0)
+
+		send("peer", b)
+		check("all there", 3, a.Hash(), b.Hash(), c.Hash())
+
+		tester.lock.RLock()
+		if len(tester.drops) != 1 || !tester.drops["bad"] {
+			t.Errorf("announced %v: dropped %v, want only the sender of the invalid block", announced, tester.drops)
+		}
+		tester.lock.RUnlock()
+		if n := tester.fetcher.held.Len(); n != 0 {
+			t.Errorf("announced %v: %d blocks still held", announced, n)
+		}
+		tester.fetcher.Stop()
+	}
 }

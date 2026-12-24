@@ -19,9 +19,11 @@ package fetcher
 import (
 	"errors"
 	"math/rand"
+	"slices"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/lru"
 	"github.com/ethereum/go-ethereum/common/prque"
 	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -53,6 +55,7 @@ const (
 	maxQueueDist = 32  // Maximum allowed distance from the chain head to queue
 	hashLimit    = 256 // Maximum number of unique blocks or headers a peer may have announced
 	blockLimit   = 64  // Maximum number of unique blocks a peer may have delivered
+	heldLimit    = 32  // Maximum number of blocks held until one built on them arrives
 )
 
 var (
@@ -91,6 +94,10 @@ type bodyRequesterFn func([]common.Hash, chan *eth.Response) (*eth.Request, erro
 
 // headerVerifierFn is a callback type to verify a block's header for fast propagation.
 type headerVerifierFn func(header *types.Header) error
+
+// headersVerifierFn is a callback type to verify a contiguous run of headers whose
+// first parent is in the local chain.
+type headersVerifierFn func(headers []*types.Header) error
 
 // blockBroadcasterFn is a callback type for broadcasting a block to connected peers.
 type blockBroadcasterFn func(block *types.Block, propagate bool)
@@ -185,6 +192,11 @@ type BlockFetcher struct {
 	queue  *prque.Prque[int64, *blockOrHeaderInject] // Queue of import operations (block-number sorted)
 	queues map[string]int                            // Per peer block counts to prevent memory exhaustion
 	queued map[common.Hash]*blockOrHeaderInject      // Set of already queued blocks (for de-dup)
+
+	// Held blocks, see HoldBlocks
+	hold          func(*types.Header) bool              // Whether to hold a block, nil to hold none
+	verifyHeaders headersVerifierFn                     // Verify the headers of held blocks and the one built on them
+	held          *lru.Cache[common.Hash, *types.Block] // Verified blocks waiting for one built on them
 
 	// Callbacks
 	getHeader      HeaderRetrievalFn  // Retrieve a header from the local chain
@@ -351,7 +363,7 @@ func (f *BlockFetcher) loop() {
 				f.queueChangeHook(hash, false)
 			}
 			number := op.number()
-			if number > height+1 {
+			if number > height+1 && len(f.heldAncestors(op.block)) == 0 {
 				f.queue.Push(op, -int64(number))
 				if f.queueChangeHook != nil {
 					f.queueChangeHook(hash, true)
@@ -771,14 +783,106 @@ func (f *BlockFetcher) importHeaders(peer string, header *types.Header) {
 	}()
 }
 
+// HoldBlocks makes the fetcher hold the blocks that hold picks, instead of
+// relaying and importing them. A held block is imported and relayed once a block
+// built on it arrives and their headers verify together. It must be called before
+// Start.
+func (f *BlockFetcher) HoldBlocks(hold func(*types.Header) bool, verifyHeaders headersVerifierFn) {
+	f.hold, f.verifyHeaders = hold, verifyHeaders
+	f.held = lru.NewCache[common.Hash, *types.Block](heldLimit)
+}
+
+// heldAncestors returns the held blocks that link block to the local chain, oldest
+// first. It returns none if the parent is in the chain or the link is incomplete.
+func (f *BlockFetcher) heldAncestors(block *types.Block) types.Blocks {
+	if f.hold == nil || block == nil {
+		return nil
+	}
+	var ancestors types.Blocks
+	for f.getBlock(block.ParentHash()) == nil {
+		parent, ok := f.held.Get(block.ParentHash())
+		if !ok {
+			return nil
+		}
+		ancestors = append(ancestors, parent)
+		block = parent
+	}
+	slices.Reverse(ancestors)
+	return ancestors
+}
+
+// verifyRun verifies the headers of block and of the held ancestors below it.
+func (f *BlockFetcher) verifyRun(ancestors types.Blocks, block *types.Block) error {
+	headers := make([]*types.Header, 0, len(ancestors)+1)
+	for _, b := range ancestors {
+		headers = append(headers, b.Header())
+	}
+	return f.verifyHeaders(append(headers, block.Header()))
+}
+
+// holdBlock keeps a block with a valid header until one built on it arrives.
+func (f *BlockFetcher) holdBlock(peer string, block *types.Block, ancestors types.Blocks) {
+	hash := block.Hash()
+	if f.held.Contains(hash) {
+		return
+	}
+	if len(ancestors) == 0 && f.getBlock(block.ParentHash()) == nil {
+		log.Debug("Unknown parent of propagated block", "peer", peer, "number", block.Number(), "hash", hash, "parent", block.ParentHash())
+		return
+	}
+	if err := f.verifyRun(ancestors, block); err != nil {
+		log.Debug("Propagated block verification failed", "peer", peer, "number", block.Number(), "hash", hash, "err", err)
+		if !errors.Is(err, consensus.ErrFutureBlock) {
+			f.dropPeer(peer)
+		}
+		return
+	}
+	log.Debug("Holding propagated block", "peer", peer, "number", block.Number(), "hash", hash)
+	f.held.Add(hash, block)
+}
+
+// importHeld imports and relays the held ancestors of a block that the chain has
+// been built on. It reports whether the block itself can be imported next.
+func (f *BlockFetcher) importHeld(peer string, ancestors types.Blocks, block *types.Block) bool {
+	if err := f.verifyRun(ancestors, block); err != nil {
+		log.Debug("Propagated block verification failed", "peer", peer, "number", block.Number(), "hash", block.Hash(), "err", err)
+		if !errors.Is(err, consensus.ErrFutureBlock) {
+			f.dropPeer(peer)
+		}
+		return false
+	}
+	for _, b := range ancestors {
+		f.held.Remove(b.Hash())
+	}
+	if _, err := f.insertChain(ancestors); err != nil {
+		log.Debug("Held block import failed", "number", ancestors[0].Number(), "count", len(ancestors), "err", err)
+		return false
+	}
+	// Peers that hold blocks too need these before the one built on them.
+	for _, b := range ancestors {
+		f.broadcastBlock(b, true)
+	}
+	return true
+}
+
 // importBlocks inserts a block into the local chain on a goroutine.
 func (f *BlockFetcher) importBlocks(peer string, block *types.Block) {
 	hash := block.Hash()
 
+	ancestors := f.heldAncestors(block)
+	if f.hold != nil && f.hold(block.Header()) {
+		// Not on a goroutine: the block built on it may be next in the queue.
+		f.holdBlock(peer, block, ancestors)
+		go func() { f.done <- hash }()
+		return
+	}
 	log.Debug("Importing propagated block", "peer", peer, "number", block.Number(), "hash", hash)
 	go func() {
 		defer func() { f.done <- hash }()
 
+		if len(ancestors) > 0 && !f.importHeld(peer, ancestors, block) {
+			return
+		}
 		parent := f.getBlock(block.ParentHash())
 		if parent == nil {
 			log.Debug("Unknown parent of propagated block", "peer", peer, "number", block.Number(), "hash", hash, "parent", block.ParentHash())

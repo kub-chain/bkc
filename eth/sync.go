@@ -45,6 +45,10 @@ const (
 	// a trusted peer announced it.
 	maxHeadVerifyGap = 2048
 
+	// maxHeadersAboveHead is the most headers startSync asks a peer for above a
+	// head that is not in strict form.
+	maxHeadersAboveHead = 16
+
 	// maxSyncCandidates is how many peers, heaviest first, startSync checks
 	// before giving up until the next wakeup.
 	maxSyncCandidates = 4
@@ -325,6 +329,20 @@ func (cs *chainSyncer) startSync() {
 			cs.penalize(peer.ID())
 			continue
 		}
+		if !h.strictSeal(header) {
+			// Not a head to stop at, but the peer's chain may go on above it.
+			above, err := fetchHeaderRange(peer, header.Number.Uint64()+1, maxHeadersAboveHead)
+			if err != nil {
+				log.Debug("Chain syncer: no headers above the head", "peer", peer.ID(), "number", header.Number, "err", err)
+				continue
+			}
+			tip := strictTip(append([]*types.Header{header}, above...), h.strictSeal)
+			if len(tip) == 0 {
+				log.Debug("Chain syncer: head not built on yet", "peer", peer.ID(), "number", header.Number)
+				continue
+			}
+			header, td = tip[len(tip)-1], weigh(td, tip[1:])
+		}
 		target, err := cs.checkHead(peerSource{peer}, header, td, cs.vouched(peer))
 		if errors.Is(err, errUntrustedFarHead) {
 			// Maybe the real head, but too far ahead to verify; while a
@@ -355,6 +373,23 @@ func (cs *chainSyncer) startSync() {
 		cs.skeletonStarted = true
 		return
 	}
+}
+
+// strictTip cuts headers, given oldest first, down to the run that links to the
+// first one and ends in the last header of it that strict accepts. The headers
+// below that one need not be accepted by strict: the chain was built on them.
+// It returns nothing if strict accepts none.
+func strictTip(headers []*types.Header, strict func(*types.Header) bool) []*types.Header {
+	end := 0
+	for i, h := range headers {
+		if i > 0 && (h.ParentHash != headers[i-1].Hash() || h.Number.Uint64() != headers[i-1].Number.Uint64()+1) {
+			break
+		}
+		if strict(h) {
+			end = i + 1
+		}
+	}
+	return headers[:end]
 }
 
 // checkHead checks header, announced by src with total difficulty td, and
@@ -616,6 +651,7 @@ func (cs *chainSyncer) extendSkeleton(best *eth.Peer, strict bool) bool {
 		log.Debug("Skeleton extend: header fetch failed", "peer", best.ID(), "err", err)
 		return !strict // a hiccup while following the tip; a lapse when claiming to be ahead
 	}
+	headers = strictTip(headers, cs.handler.strictSeal)
 	if len(headers) == 0 {
 		return !strict
 	}
