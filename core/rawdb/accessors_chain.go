@@ -390,31 +390,7 @@ func ReadBodyRLP(db ethdb.Reader, hash common.Hash, number uint64) rlp.RawValue 
 		data, _ = db.Get(blockBodyKey(number, hash))
 		return nil
 	})
-	return completeBodyRLP(db, hash, number, data)
-}
-
-// completeBodyRLP appends the empty withdrawals list to a body that was stored
-// without one while its header commits to it. Peers do not accept the body
-// otherwise. Any other body is returned as is.
-func completeBodyRLP(db ethdb.Reader, hash common.Hash, number uint64, data rlp.RawValue) rlp.RawValue {
-	content, _, err := rlp.SplitList(data)
-	if err != nil {
-		return data
-	}
-	// Transactions and uncles only, the withdrawals are the third item.
-	if items, err := rlp.CountValues(content); err != nil || items != 2 {
-		return data
-	}
-	header := ReadHeader(db, hash, number)
-	if header == nil || !header.EmptyWithdrawalsHash() {
-		return data
-	}
-	w := rlp.NewEncoderBuffer(nil)
-	list := w.List()
-	w.Write(content)
-	w.Write(rlp.EmptyList)
-	w.ListEnd(list)
-	return w.ToBytes()
+	return data
 }
 
 // ReadCanonicalBodyRLP retrieves the block body (transactions and uncles) for the
