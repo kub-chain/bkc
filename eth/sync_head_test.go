@@ -28,6 +28,7 @@ import (
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/eth/ethconfig"
 	"github.com/ethereum/go-ethereum/eth/protocols/eth"
 	"github.com/ethereum/go-ethereum/p2p"
 	"github.com/ethereum/go-ethereum/p2p/enode"
@@ -292,5 +293,107 @@ func TestSyncTrustedFirst(t *testing.T) {
 		if !slices.Equal(ids(got), tt.want) {
 			t.Errorf("trusted %v: order %v, want %v", tt.trusted, ids(got), tt.want)
 		}
+	}
+}
+
+// TestSyncSlowClock checks that headers ahead of the local clock neither count
+// against the peer that serves them nor keep the ones below them from being
+// used, both for extending the skeleton and for a new sync target.
+func TestSyncSlowClock(t *testing.T) {
+	// Blocks are 10 seconds apart, and ethash takes them up to 15 seconds ahead:
+	// block 6 is the last one that is not from the future.
+	gspec := &core.Genesis{Config: params.TestChainConfig, Difficulty: big.NewInt(1), Timestamp: uint64(time.Now().Unix()) - 50}
+	_, blocks, _ := core.GenerateChainWithGenesis(gspec, ethash.NewFaker(), 10, nil)
+	valid := make([]*types.Header, len(blocks))
+	for i, b := range blocks {
+		valid[i] = b.Header()
+	}
+	invalid := slices.Clone(valid)
+	invalid[5] = types.CopyHeader(valid[5])
+	invalid[5].Difficulty = new(big.Int).Add(valid[5].Difficulty, common.Big1)
+
+	tests := []struct {
+		name     string
+		local    int // blocks the node has
+		served   []*types.Header
+		extended bool
+		head     uint64 // skeleton head afterwards
+		dropped  bool
+		target   uint64 // sync target for the head of the served chain, 0 for none
+	}{
+		{name: "all usable", local: 4, served: valid[:6], extended: true, head: 6, target: 6},
+		{name: "some ahead", local: 4, served: valid, extended: true, head: 6, target: 6},
+		{name: "all ahead", local: 6, served: valid, head: 6},
+		{name: "invalid", local: 4, served: invalid[:6], head: 4, dropped: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db := rawdb.NewMemoryDatabase()
+			chain, err := core.NewBlockChain(db, gspec, ethash.NewFaker(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer chain.Stop()
+			if _, err := chain.InsertChain(blocks[:tt.local]); err != nil {
+				t.Fatal(err)
+			}
+			h, err := newHandler(&handlerConfig{Database: db, Chain: chain, TxPool: newTestTxPool(), Network: 1, Sync: ethconfig.FullSync})
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.Start(1000)
+			defer h.Stop()
+			if err := h.downloader.BeaconSync(valid[tt.local-1], nil); err != nil {
+				t.Fatal(err)
+			}
+			for i := 0; i < 100 && h.downloader.SkeletonHead() == nil; i++ {
+				time.Sleep(20 * time.Millisecond)
+			}
+
+			// The peer answers header requests by number out of the served chain.
+			app, net := p2p.MsgPipe()
+			defer app.Close()
+			defer net.Close()
+			peer := eth.NewPeer(eth.ETH69, p2p.NewPeerPipe(enode.ID{1}, "", nil, app), app, nil, nil)
+			defer peer.Close()
+			go eth.Handle((*ethHandler)(h), peer)
+			go func() {
+				for {
+					msg, err := net.ReadMsg()
+					if err != nil {
+						return
+					}
+					var req eth.GetBlockHeadersPacket
+					if msg.Code == eth.GetBlockHeadersMsg && msg.Decode(&req) == nil {
+						p2p.Send(net, eth.BlockHeadersMsg, []any{req.RequestId, tt.served[min(req.Origin.Number-1, uint64(len(tt.served))):]})
+					}
+					msg.Discard()
+				}
+			}()
+
+			cs := &chainSyncer{handler: h}
+			if have := cs.extendSkeleton(peer, true); have != tt.extended {
+				t.Errorf("extended: %v, want %v", have, tt.extended)
+			}
+			if have := h.downloader.SkeletonHead().Number.Uint64(); have != tt.head {
+				t.Errorf("skeleton head %d, want %d", have, tt.head)
+			}
+			if have := cs.isPenalized(peer.ID()); have != tt.dropped {
+				t.Errorf("peer dropped: %v, want %v", have, tt.dropped)
+			}
+
+			// The same chain, with its head as the sync target.
+			head := tt.served[len(tt.served)-1]
+			td := weigh(chain.GetTd(blocks[tt.local-1].Hash(), uint64(tt.local)), tt.served[tt.local:])
+			target, err := cs.checkUnlinkedHead(newFakeSource("src", tt.served...), head, td, false)
+			switch {
+			case tt.target == 0 && err == nil:
+				t.Errorf("target %d, want none", target.Number)
+			case tt.target != 0 && err != nil:
+				t.Errorf("no target: %v, want %d", err, tt.target)
+			case tt.target != 0 && target.Number.Uint64() != tt.target:
+				t.Errorf("target %d, want %d", target.Number, tt.target)
+			}
+		})
 	}
 }

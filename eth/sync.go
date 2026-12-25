@@ -440,8 +440,9 @@ func (cs *chainSyncer) trustedConnected() bool {
 
 // checkUnlinkedHead checks a head whose parent is unknown to the local chain
 // and returns it as the sync target once it is linked through src and
-// verified. A head too far ahead for that is the target only if src is
-// vouched for.
+// verified. If it is ahead of the local clock, the target is the last header
+// below it that is not. A head too far ahead to verify is the target only if
+// src is vouched for.
 func (cs *chainSyncer) checkUnlinkedHead(src headerSource, header *types.Header, td *big.Int, vouched bool) (*types.Header, error) {
 	headers, anchorTd, err := cs.linkHead(src, header)
 	if errors.Is(err, errAncestryTooLong) {
@@ -457,10 +458,10 @@ func (cs *chainSyncer) checkUnlinkedHead(src headerSource, header *types.Header,
 	if td.Cmp(want) != 0 {
 		return nil, fmt.Errorf("td %v, want %v", td, want)
 	}
-	if err := cs.verifyHeaders(headers); err != nil {
+	if headers, err = cs.verifyHeaders(headers); err != nil {
 		return nil, err
 	}
-	return header, nil
+	return headers[len(headers)-1], nil
 }
 
 // warnFarHead warns, at most every farHeadWarnInterval, that an untrusted
@@ -483,17 +484,23 @@ func weigh(td *big.Int, headers []*types.Header) *big.Int {
 }
 
 // verifyHeaders verifies a contiguous run of headers whose first parent is in
-// the local chain.
-func (cs *chainSyncer) verifyHeaders(headers []*types.Header) error {
+// the local chain. It returns the headers up to the first one that is ahead of
+// the local clock: that one may still be valid, and it says nothing against the
+// peer or the headers below it. If none is left the error is ErrFutureBlock.
+func (cs *chainSyncer) verifyHeaders(headers []*types.Header) ([]*types.Header, error) {
 	chain := cs.handler.chain
 	abort, results := chain.Engine().VerifyHeaders(chain, headers)
 	defer close(abort)
 	for i := range headers {
-		if err := <-results; err != nil {
-			return fmt.Errorf("header %d: %w", headers[i].Number, err)
+		err := <-results
+		if i > 0 && errors.Is(err, consensus.ErrFutureBlock) {
+			return headers[:i], nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("header %d: %w", headers[i].Number, err)
 		}
 	}
-	return nil
+	return headers, nil
 }
 
 // linkHead pulls from src the headers between header and the local chain,
@@ -598,7 +605,8 @@ func (cs *chainSyncer) feedSkeletonHead() {
 // every later wakeup.
 //
 // When the skeleton head is in the local chain, the headers are linked to it
-// and verified first, and a peer serving invalid ones is dropped. Below that
+// and verified first, and a peer serving invalid ones is dropped. Ones ahead of
+// the local clock are left for a later wakeup. Below that
 // (a sync still filling) they cannot be verified yet, so they are taken only
 // from a vouched-for peer; block import verifies them.
 func (cs *chainSyncer) extendSkeleton(best *eth.Peer, strict bool) bool {
@@ -631,7 +639,12 @@ func (cs *chainSyncer) extendSkeleton(best *eth.Peer, strict bool) bool {
 		if len(headers) == 0 {
 			return false // not on the local chain: its head is checked afresh
 		}
-		if err := cs.verifyHeaders(headers); err != nil {
+		headers, err = cs.verifyHeaders(headers)
+		if errors.Is(err, consensus.ErrFutureBlock) {
+			log.Debug("Skeleton extend: headers not usable yet", "peer", best.ID(), "err", err)
+			return false
+		}
+		if err != nil {
 			log.Debug("Skeleton extend: invalid headers, dropping peer", "peer", best.ID(), "err", err)
 			cs.penalize(best.ID())
 			return false
