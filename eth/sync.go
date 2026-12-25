@@ -45,8 +45,8 @@ const (
 	// a trusted peer announced it.
 	maxHeadVerifyGap = 2048
 
-	// maxHeadersAboveHead is the most headers startSync asks a peer for above a
-	// head that is not in strict form.
+	// maxHeadersAboveHead is the most headers startSync asks a peer for above its
+	// head. They are used if the head is not in strict form.
 	maxHeadersAboveHead = 16
 
 	// maxSyncCandidates is how many peers, heaviest first, startSync checks
@@ -321,7 +321,7 @@ func (cs *chainSyncer) startSync() {
 		checked++
 		// Fetch its head header (the only way to learn an eth/66 peer's head
 		// number).
-		header, err := fetchHeadHeader(peer, hash)
+		headers, err := fetchHead(peer, hash)
 		if err != nil {
 			// A peer that cannot serve the head it announced is no sync target, and
 			// left connected it would be picked again on every wakeup.
@@ -329,14 +329,10 @@ func (cs *chainSyncer) startSync() {
 			cs.penalize(peer.ID())
 			continue
 		}
+		header := headers[0]
 		if !h.strictSeal(header) {
 			// Not a head to stop at, but the peer's chain may go on above it.
-			above, err := fetchHeaderRange(peer, header.Number.Uint64()+1, maxHeadersAboveHead)
-			if err != nil {
-				log.Debug("Chain syncer: no headers above the head", "peer", peer.ID(), "number", header.Number, "err", err)
-				continue
-			}
-			tip := strictTip(append([]*types.Header{header}, above...), h.strictSeal)
+			tip := strictTip(headers, h.strictSeal)
 			if len(tip) == 0 {
 				log.Debug("Chain syncer: head not built on yet", "peer", peer.ID(), "number", header.Number)
 				continue
@@ -682,12 +678,13 @@ func (cs *chainSyncer) extendSkeleton(best *eth.Peer, strict bool) bool {
 	return true
 }
 
-// fetchHeadHeader pulls a single header from the peer by hash, used to
-// resolve a peer-announced head into the *types.Header that BeaconSync
-// requires as its target.
-func fetchHeadHeader(peer *eth.Peer, hash common.Hash) (*types.Header, error) {
+// fetchHead pulls the header with the given hash from the peer, used to resolve
+// a peer-announced head into the *types.Header that BeaconSync requires as its
+// target. In the same request it asks for the headers above it, which a peer has
+// if its chain went on since the announcement. Those are not checked to link.
+func fetchHead(peer *eth.Peer, hash common.Hash) ([]*types.Header, error) {
 	sink := make(chan *eth.Response, 1)
-	req, err := peer.RequestOneHeader(hash, sink)
+	req, err := peer.RequestHeadersByHash(hash, 1+maxHeadersAboveHead, 0, false, sink)
 	if err != nil {
 		return nil, err
 	}
@@ -702,12 +699,12 @@ func fetchHeadHeader(peer *eth.Peer, hash common.Hash) (*types.Header, error) {
 			return nil, errors.New("nil response")
 		}
 		headers := *res.Res.(*eth.BlockHeadersRequest)
-		if len(headers) != 1 || headers[0].Hash() != hash {
+		if len(headers) == 0 || len(headers) > 1+maxHeadersAboveHead || headers[0].Hash() != hash {
 			res.Done <- errors.New("head header mismatch")
 			return nil, errors.New("head header mismatch")
 		}
 		res.Done <- nil
-		return headers[0], nil
+		return headers, nil
 	case <-timer.C:
 		return nil, errors.New("head header request timed out")
 	}

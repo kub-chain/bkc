@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/consensus/ethash"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/rawdb"
@@ -1089,5 +1090,106 @@ func TestHeldBlock(t *testing.T) {
 			t.Errorf("announced %v: %d blocks still held", announced, n)
 		}
 		tester.fetcher.Stop()
+	}
+}
+
+// TestHeldBlockFuture checks that a block to be held, or the one built on it, is
+// not lost if it arrives before its timestamp.
+func TestHeldBlockFuture(t *testing.T) {
+	tests := []struct {
+		name         string
+		heldIn       int64 // timestamp of the held block, in seconds from now
+		childIn      int64 // timestamp of the one built on it
+		invalid      bool  // whether the held block is invalid
+		early, final uint64
+		drop         bool
+	}{
+		{name: "none", heldIn: -2, childIn: -1, early: 2, final: 2},
+		{name: "held", heldIn: 1, childIn: 1, final: 2},
+		{name: "child", heldIn: -1, childIn: 1, final: 2},
+		{name: "both", heldIn: 1, childIn: 2, final: 2},
+		{name: "invalid", heldIn: 1, childIn: 1, invalid: true, drop: true},
+		{name: "too far", heldIn: maxFutureWait + 10, childIn: maxFutureWait + 11},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Start right after a full second, so that the first check is early.
+			time.Sleep(time.Until(time.Now().Truncate(time.Second).Add(time.Second)))
+			now := time.Now().Unix()
+			build := func(parent *types.Block, in int64) *types.Block {
+				return types.NewBlockWithHeader(&types.Header{ParentHash: parent.Hash(), Number: new(big.Int).Add(parent.Number(), common.Big1), Difficulty: common.Big1, Time: uint64(now + in)})
+			}
+			held := build(genesis, tt.heldIn)
+			child := build(held, tt.childIn)
+
+			verify := func(headers []*types.Header) error {
+				for _, h := range headers {
+					if h.Time > uint64(time.Now().Unix()) {
+						return consensus.ErrFutureBlock
+					}
+					if tt.invalid {
+						return errors.New("invalid")
+					}
+				}
+				return nil
+			}
+			tester := &fetcherTester{
+				hashes:  []common.Hash{genesis.Hash()},
+				headers: map[common.Hash]*types.Header{genesis.Hash(): genesis.Header()},
+				blocks:  map[common.Hash]*types.Block{genesis.Hash(): genesis},
+				drops:   make(map[string]bool),
+			}
+			tester.fetcher = NewBlockFetcher(false, tester.getHeader, tester.getBlock, tester.verifyHeader, tester.broadcastBlock, tester.chainHeight, tester.insertHeaders, tester.insertChain, tester.dropPeer)
+			tester.fetcher.HoldBlocks(func(h *types.Header) bool { return h.Hash() == held.Hash() }, verify)
+			tester.fetcher.Start()
+			defer tester.fetcher.Stop()
+
+			tester.fetcher.Enqueue("peer", held)
+			tester.fetcher.Enqueue("peer", child)
+			time.Sleep(300 * time.Millisecond)
+			if have := tester.chainHeight(); have != tt.early {
+				t.Errorf("height %d on arrival, want %d", have, tt.early)
+			}
+			time.Sleep(time.Until(time.Unix(now+2, 0).Add(300 * time.Millisecond)))
+			if have := tester.chainHeight(); have != tt.final {
+				t.Errorf("height %d in the end, want %d", have, tt.final)
+			}
+			tester.lock.RLock()
+			defer tester.lock.RUnlock()
+			if tester.drops["peer"] != tt.drop {
+				t.Errorf("peer dropped: %v, want %v", tester.drops["peer"], tt.drop)
+			}
+		})
+	}
+}
+
+// TestHeldBlockTrim checks the limits on the held blocks other than their number.
+func TestHeldBlockTrim(t *testing.T) {
+	f := &BlockFetcher{}
+	f.HoldBlocks(nil, nil)
+	add := func(number int64, size int) common.Hash {
+		b := types.NewBlockWithHeader(&types.Header{Number: big.NewInt(number), Extra: make([]byte, size)})
+		f.held.Add(b.Hash(), b)
+		return b.Hash()
+	}
+	check := func(what string, want ...common.Hash) {
+		t.Helper()
+		if have := f.held.Keys(); !slices.Equal(have, want) {
+			t.Errorf("%s: held %x, want %x", what, have, want)
+		}
+	}
+	a, b, c := add(10, 0), add(11, 0), add(12, 0)
+	f.trimHeld(10 + maxUncleDist)
+	check("near the head", a, b, c)
+	f.trimHeld(11 + maxUncleDist)
+	check("one too old", b, c)
+
+	d, e, g := add(13, heldSizeLimit/2), add(14, heldSizeLimit/4), add(15, heldSizeLimit/2)
+	f.trimHeld(13)
+	check("too large", b, c, e, g)
+	if f.held.Contains(d) {
+		t.Error("least recently used large block kept")
 	}
 }

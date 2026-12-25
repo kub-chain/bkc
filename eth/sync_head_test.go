@@ -28,6 +28,7 @@ import (
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/eth/ethconfig"
 	"github.com/ethereum/go-ethereum/eth/protocols/eth"
 	"github.com/ethereum/go-ethereum/p2p"
 	"github.com/ethereum/go-ethereum/p2p/enode"
@@ -321,5 +322,41 @@ func TestStrictTip(t *testing.T) {
 	unlinked := append(run("l"), run("ss")[1])
 	if have := len(strictTip(unlinked, strict)); have != 0 {
 		t.Errorf("unlinked: kept %d headers, want 0", have)
+	}
+}
+
+// TestFetchHead checks that a peer's head comes with the headers above it, up to
+// maxHeadersAboveHead of them, in a single request.
+func TestFetchHead(t *testing.T) {
+	const height = 2 * maxHeadersAboveHead
+	full := newTestHandlerWithBlocks(height, ethconfig.FullSync)
+	defer full.close()
+
+	app, net := p2p.MsgPipe()
+	defer app.Close()
+	defer net.Close()
+	local := eth.NewPeer(eth.ETH69, p2p.NewPeerPipe(enode.ID{1}, "", nil, app), app, nil, nil)
+	remote := eth.NewPeer(eth.ETH69, p2p.NewPeerPipe(enode.ID{2}, "", nil, net), net, full.txpool, nil)
+	defer local.Close()
+	defer remote.Close()
+	go eth.Handle((*ethHandler)(full.handler), local)
+	go eth.Handle((*ethHandler)(full.handler), remote)
+
+	for _, tt := range []struct{ number, want uint64 }{{1, 1 + maxHeadersAboveHead}, {height - 2, 3}, {height, 1}} {
+		headers, err := fetchHead(local, full.chain.GetCanonicalHash(tt.number))
+		if err != nil {
+			t.Fatalf("head %d: %v", tt.number, err)
+		}
+		if uint64(len(headers)) != tt.want {
+			t.Errorf("head %d: %d headers, want %d", tt.number, len(headers), tt.want)
+		}
+		for i, h := range headers {
+			if h.Hash() != full.chain.GetCanonicalHash(tt.number+uint64(i)) {
+				t.Errorf("head %d: wrong header at %d", tt.number, i)
+			}
+		}
+	}
+	if _, err := fetchHead(local, common.Hash{1}); err == nil {
+		t.Error("head unknown to the peer: no error")
 	}
 }
