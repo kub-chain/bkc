@@ -537,12 +537,14 @@ func (cs *chainSyncer) countValid(headers []*types.Header) (int, error) {
 
 // usableHeaders verifies like verifyHeaders, but cuts the headers where they get
 // ahead of the local clock. The first one that is may still be valid, and it says
-// nothing against the peer or the headers below it. If nothing is left the error is ErrFutureBlock.
+// nothing against the peer or the headers below it. As it is not verified, it
+// does not count as built on them either, so what is left ends in a seal in
+// strict form again. If nothing is left the error is ErrFutureBlock.
 func (cs *chainSyncer) usableHeaders(headers []*types.Header) ([]*types.Header, error) {
 	valid, err := cs.countValid(headers)
 	if errors.Is(err, consensus.ErrFutureBlock) {
-		if valid > 0 {
-			return headers[:valid], nil
+		if usable := strictTip(headers[:valid], cs.handler.strictSeal); len(usable) > 0 {
+			return usable, nil
 		}
 	}
 	if err != nil {

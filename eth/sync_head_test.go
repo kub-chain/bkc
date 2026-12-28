@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/consensus/ethash"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/rawdb"
@@ -460,5 +461,66 @@ func TestSyncSlowClock(t *testing.T) {
 				t.Errorf("target %d, want %d", target.Number, tt.target)
 			}
 		})
+	}
+}
+
+// clockEngine is a fake engine whose only check is that a header is not ahead of
+// the clock.
+type clockEngine struct{ longExtraEngine }
+
+func (clockEngine) VerifyHeaders(chain consensus.ChainHeaderReader, headers []*types.Header) (chan<- struct{}, <-chan error) {
+	results := make(chan error, len(headers))
+	for _, h := range headers {
+		if h.Time > uint64(time.Now().Unix()) {
+			results <- consensus.ErrFutureBlock
+		} else {
+			results <- nil
+		}
+	}
+	return make(chan struct{}), results
+}
+
+// TestSyncSlowClockStrictSeal checks that a header ahead of the local clock does
+// not count as built on the ones below it: without it, they have to end in a seal
+// in strict form.
+func TestSyncSlowClockStrictSeal(t *testing.T) {
+	config := *params.TestChainConfig
+	config.Clique = &params.CliqueConfig{Period: 1, Epoch: 30000}
+	gspec := &core.Genesis{Config: &config, Difficulty: big.NewInt(1), ExtraData: make([]byte, 32+20+65)}
+	db := rawdb.NewMemoryDatabase()
+	chain, err := core.NewBlockChain(db, gspec, clockEngine{longExtraEngine{ethash.NewFullFaker()}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer chain.Stop()
+	cs := &chainSyncer{handler: &handler{chain: chain, database: db}}
+
+	// s: seal in strict form, l: not in strict form, S: strict and ahead of the clock.
+	for forms, want := range map[string]int{"s": 1, "sls": 3, "slS": 1, "sllS": 1, "slsS": 3, "ssSs": 2, "lS": 0, "S": 0} {
+		var headers []*types.Header
+		parent := chain.Genesis().Header()
+		for _, f := range forms {
+			h := &types.Header{ParentHash: parent.Hash(), Number: new(big.Int).Add(parent.Number, common.Big1), Difficulty: big.NewInt(2), Extra: make([]byte, 32+65)}
+			if f == 'l' {
+				h.Extra[32+32] = 0xf0
+			}
+			if f == 'S' {
+				h.Time = uint64(time.Now().Unix()) + 100
+			}
+			headers = append(headers, h)
+			parent = h
+		}
+		have, err := cs.usableHeaders(headers)
+		if len(have) != want || errors.Is(err, consensus.ErrFutureBlock) != (want == 0) {
+			t.Errorf("%s: %d headers and error %v, want %d", forms, len(have), err, want)
+		}
+		head := headers[len(headers)-1]
+		target, err := cs.checkUnlinkedHead(newFakeSource("src", headers...), head, weigh(common.Big1, headers), false)
+		if want == 0 && !errors.Is(err, consensus.ErrFutureBlock) {
+			t.Errorf("%s: target %v and error %v, want none", forms, target, err)
+		}
+		if want > 0 && target != headers[want-1] {
+			t.Errorf("%s: target %v and error %v, want header %d", forms, target, err, want)
+		}
 	}
 }
