@@ -646,6 +646,11 @@ func (c *Client) dispatch(codec ServerCodec) {
 
 		case err := <-c.readErr:
 			conn.handler.log.Debug("RPC connection read error", "err", err)
+			if _, ok := conn.codec.(*websocketCodec); ok {
+				// The WebSocket peer is gone and can't receive any response,
+				// so stop its running calls instead of waiting for them.
+				conn.handler.cancelRoot()
+			}
 			conn.close(err, lastOp)
 			reading = false
 

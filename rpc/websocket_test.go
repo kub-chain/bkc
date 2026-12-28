@@ -458,3 +458,43 @@ func TestWebsocketMethodNameLengthLimit(t *testing.T) {
 		})
 	}
 }
+
+// disconnectTestService reports how the context of a running call ended.
+type disconnectTestService struct {
+	started chan struct{}
+	result  chan error
+}
+
+func (s *disconnectTestService) Wait(ctx context.Context) {
+	close(s.started)
+	select {
+	case <-ctx.Done():
+		s.result <- ctx.Err()
+	case <-time.After(5 * time.Second):
+		s.result <- nil
+	}
+}
+
+// This test checks that a running call is cancelled when the WebSocket client disconnects.
+func TestWebsocketDisconnectCancelsCall(t *testing.T) {
+	srv := newTestServer()
+	svc := &disconnectTestService{started: make(chan struct{}), result: make(chan error, 1)}
+	if err := srv.RegisterName("disconnect", svc); err != nil {
+		t.Fatal(err)
+	}
+	httpsrv := httptest.NewServer(srv.WebsocketHandler([]string{"*"}))
+	defer httpsrv.Close()
+	defer srv.Stop()
+
+	client, err := DialWebsocket(context.Background(), "ws:"+strings.TrimPrefix(httpsrv.URL, "http:"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go client.Call(nil, "disconnect_wait")
+	<-svc.started
+	client.Close()
+
+	if err := <-svc.result; err == nil {
+		t.Fatal("call was not cancelled after the client disconnected")
+	}
+}

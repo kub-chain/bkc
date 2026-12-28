@@ -266,6 +266,10 @@ func (m *matcherEnv) processEpoch(epochIndex uint32) ([]*types.Log, error) {
 func (m *matcherEnv) getLogsFromMatches(matches potentialMatches) ([]*types.Log, error) {
 	var logs []*types.Log
 	for _, match := range matches {
+		// Reading a log does not check the context, so stop here if the caller is gone.
+		if err := m.ctx.Err(); err != nil {
+			return logs, err
+		}
 		if match < m.firstIndex || match > m.lastIndex {
 			continue
 		}
@@ -288,6 +292,9 @@ func (m *matcherEnv) getAllMatches(mapIndices []uint32) ([]potentialMatches, err
 	instance := m.matcher.newInstance(mapIndices)
 	resultsMap := make(map[uint32]potentialMatches)
 	for layerIndex := uint32(0); len(resultsMap) < len(mapIndices); layerIndex++ {
+		if err := m.ctx.Err(); err != nil {
+			return nil, err
+		}
 		results, err := instance.getMatchesForLayer(m.ctx, layerIndex)
 		if err != nil {
 			return nil, err
