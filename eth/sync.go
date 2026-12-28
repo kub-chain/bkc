@@ -45,6 +45,10 @@ const (
 	// a trusted peer announced it.
 	maxHeadVerifyGap = 2048
 
+	// maxHeadersAboveHead is the most headers startSync asks a peer for above its
+	// head. They are used if the head is not in strict form.
+	maxHeadersAboveHead = 16
+
 	// maxSyncCandidates is how many peers, heaviest first, startSync checks
 	// before giving up until the next wakeup.
 	maxSyncCandidates = 4
@@ -317,13 +321,23 @@ func (cs *chainSyncer) startSync() {
 		checked++
 		// Fetch its head header (the only way to learn an eth/66 peer's head
 		// number).
-		header, err := fetchHeadHeader(peer, hash)
+		headers, err := fetchHead(peer, hash)
 		if err != nil {
 			// A peer that cannot serve the head it announced is no sync target, and
 			// left connected it would be picked again on every wakeup.
 			log.Debug("Chain syncer: head header fetch failed, dropping peer", "peer", peer.ID(), "err", err)
 			cs.penalize(peer.ID())
 			continue
+		}
+		header := headers[0]
+		if !h.strictSeal(header) {
+			// Not a head to stop at, but the peer's chain may go on above it.
+			tip := strictTip(headers, h.strictSeal)
+			if len(tip) == 0 {
+				log.Debug("Chain syncer: head not built on yet", "peer", peer.ID(), "number", header.Number)
+				continue
+			}
+			header, td = tip[len(tip)-1], weigh(td, tip[1:])
 		}
 		target, err := cs.checkHead(peerSource{peer}, header, td, cs.vouched(peer))
 		if errors.Is(err, errUntrustedFarHead) {
@@ -355,6 +369,23 @@ func (cs *chainSyncer) startSync() {
 		cs.skeletonStarted = true
 		return
 	}
+}
+
+// strictTip cuts headers, given oldest first, down to the run that links to the
+// first one and ends in the last header of it that strict accepts. The headers
+// below that one need not be accepted by strict: the chain was built on them.
+// It returns nothing if strict accepts none.
+func strictTip(headers []*types.Header, strict func(*types.Header) bool) []*types.Header {
+	end := 0
+	for i, h := range headers {
+		if i > 0 && (h.ParentHash != headers[i-1].Hash() || h.Number.Uint64() != headers[i-1].Number.Uint64()+1) {
+			break
+		}
+		if strict(h) {
+			end = i + 1
+		}
+	}
+	return headers[:end]
 }
 
 // checkHead checks header, announced by src with total difficulty td, and
@@ -458,7 +489,7 @@ func (cs *chainSyncer) checkUnlinkedHead(src headerSource, header *types.Header,
 	if td.Cmp(want) != 0 {
 		return nil, fmt.Errorf("td %v, want %v", td, want)
 	}
-	if headers, err = cs.verifyHeaders(headers); err != nil {
+	if headers, err = cs.usableHeaders(headers); err != nil {
 		return nil, err
 	}
 	return headers[len(headers)-1], nil
@@ -484,21 +515,38 @@ func weigh(td *big.Int, headers []*types.Header) *big.Int {
 }
 
 // verifyHeaders verifies a contiguous run of headers whose first parent is in
-// the local chain. It returns the headers up to the first one that is ahead of
-// the local clock: that one may still be valid, and it says nothing against the
-// peer or the headers below it. If none is left the error is ErrFutureBlock.
-func (cs *chainSyncer) verifyHeaders(headers []*types.Header) ([]*types.Header, error) {
+// the local chain.
+func (cs *chainSyncer) verifyHeaders(headers []*types.Header) error {
+	_, err := cs.countValid(headers)
+	return err
+}
+
+// countValid verifies like verifyHeaders and also returns how many headers are
+// valid before the one the error is about.
+func (cs *chainSyncer) countValid(headers []*types.Header) (int, error) {
 	chain := cs.handler.chain
 	abort, results := chain.Engine().VerifyHeaders(chain, headers)
 	defer close(abort)
 	for i := range headers {
-		err := <-results
-		if i > 0 && errors.Is(err, consensus.ErrFutureBlock) {
-			return headers[:i], nil
+		if err := <-results; err != nil {
+			return i, fmt.Errorf("header %d: %w", headers[i].Number, err)
 		}
-		if err != nil {
-			return nil, fmt.Errorf("header %d: %w", headers[i].Number, err)
+	}
+	return len(headers), nil
+}
+
+// usableHeaders verifies like verifyHeaders, but cuts the headers where they get
+// ahead of the local clock. The first one that is may still be valid, and it says
+// nothing against the peer or the headers below it. If nothing is left the error is ErrFutureBlock.
+func (cs *chainSyncer) usableHeaders(headers []*types.Header) ([]*types.Header, error) {
+	valid, err := cs.countValid(headers)
+	if errors.Is(err, consensus.ErrFutureBlock) {
+		if valid > 0 {
+			return headers[:valid], nil
 		}
+	}
+	if err != nil {
+		return nil, err
 	}
 	return headers, nil
 }
@@ -624,6 +672,7 @@ func (cs *chainSyncer) extendSkeleton(best *eth.Peer, strict bool) bool {
 		log.Debug("Skeleton extend: header fetch failed", "peer", best.ID(), "err", err)
 		return !strict // a hiccup while following the tip; a lapse when claiming to be ahead
 	}
+	headers = strictTip(headers, cs.handler.strictSeal)
 	if len(headers) == 0 {
 		return !strict
 	}
@@ -639,7 +688,7 @@ func (cs *chainSyncer) extendSkeleton(best *eth.Peer, strict bool) bool {
 		if len(headers) == 0 {
 			return false // not on the local chain: its head is checked afresh
 		}
-		headers, err = cs.verifyHeaders(headers)
+		headers, err = cs.usableHeaders(headers)
 		if errors.Is(err, consensus.ErrFutureBlock) {
 			log.Debug("Skeleton extend: headers not usable yet", "peer", best.ID(), "err", err)
 			return false
@@ -659,12 +708,13 @@ func (cs *chainSyncer) extendSkeleton(best *eth.Peer, strict bool) bool {
 	return true
 }
 
-// fetchHeadHeader pulls a single header from the peer by hash, used to
-// resolve a peer-announced head into the *types.Header that BeaconSync
-// requires as its target.
-func fetchHeadHeader(peer *eth.Peer, hash common.Hash) (*types.Header, error) {
+// fetchHead pulls the header with the given hash from the peer, used to resolve
+// a peer-announced head into the *types.Header that BeaconSync requires as its
+// target. In the same request it asks for the headers above it, which a peer has
+// if its chain went on since the announcement. Those are not checked to link.
+func fetchHead(peer *eth.Peer, hash common.Hash) ([]*types.Header, error) {
 	sink := make(chan *eth.Response, 1)
-	req, err := peer.RequestOneHeader(hash, sink)
+	req, err := peer.RequestHeadersByHash(hash, 1+maxHeadersAboveHead, 0, false, sink)
 	if err != nil {
 		return nil, err
 	}
@@ -679,12 +729,12 @@ func fetchHeadHeader(peer *eth.Peer, hash common.Hash) (*types.Header, error) {
 			return nil, errors.New("nil response")
 		}
 		headers := *res.Res.(*eth.BlockHeadersRequest)
-		if len(headers) != 1 || headers[0].Hash() != hash {
+		if len(headers) == 0 || len(headers) > 1+maxHeadersAboveHead || headers[0].Hash() != hash {
 			res.Done <- errors.New("head header mismatch")
 			return nil, errors.New("head header mismatch")
 		}
 		res.Done <- nil
-		return headers[0], nil
+		return headers, nil
 	case <-timer.C:
 		return nil, errors.New("head header request timed out")
 	}

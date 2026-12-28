@@ -20,9 +20,12 @@ import (
 	"context"
 	crand "crypto/rand"
 	"math/rand"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
 )
 
 func TestMatcher(t *testing.T) {
@@ -83,5 +86,99 @@ func TestMatcher(t *testing.T) {
 		if !found {
 			t.Fatalf("Log search did not return expected log (addresses: %v, topics: %v, expected log: %v)", addresses, topics, *log)
 		}
+	}
+}
+
+// cancelLogBackend cancels the search when the first log is read.
+type cancelLogBackend struct {
+	MatcherBackend
+	cancel context.CancelFunc
+	reads  atomic.Int32
+}
+
+func (b *cancelLogBackend) GetLogByLvIndex(ctx context.Context, lvIndex uint64) (*types.Log, error) {
+	b.cancel()
+	b.reads.Add(1)
+	return b.MatcherBackend.GetLogByLvIndex(ctx, lvIndex)
+}
+
+// cancelRowBackend cancels the search when the first row is read. It reports
+// every base row as full, so that the search needs a second mapping layer.
+type cancelRowBackend struct {
+	MatcherBackend
+	cancel   context.CancelFunc
+	extReads atomic.Int32
+}
+
+func (b *cancelRowBackend) GetFilterMapRows(ctx context.Context, mapIndices []uint32, rowIndex uint32, baseLayerOnly bool) ([]FilterRow, error) {
+	b.cancel()
+	rows := make([]FilterRow, len(mapIndices))
+	if !baseLayerOnly {
+		b.extReads.Add(1)
+		return rows, nil
+	}
+	for i := range rows {
+		rows[i] = make(FilterRow, b.GetParams().maxRowLength(0))
+	}
+	return rows, nil
+}
+
+// This test checks that a log index search stops when its context is cancelled,
+// both while reading logs and between mapping layers.
+func TestMatcherCancel(t *testing.T) {
+	ts := newTestSetup(t)
+	defer ts.close()
+
+	ts.chain.addBlocks(100, 10, 10, 4, true)
+	ts.setHistory(0, false)
+	ts.fm.WaitIdle()
+
+	// Search for the addresses of all logs in a few blocks, so that every worker
+	// has many logs to read.
+	var addresses []common.Address
+	for _, bhash := range ts.chain.canonical[:20] {
+		for _, receipt := range ts.chain.receipts[bhash] {
+			for _, log := range receipt.Logs {
+				addresses = append(addresses, log.Address)
+			}
+		}
+	}
+	search := func(ctx context.Context, mb MatcherBackend) ([]*types.Log, error) {
+		return GetPotentialMatches(ctx, mb, 0, 1000, addresses, nil)
+	}
+	checkErr := func(err error) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), context.Canceled.Error()) {
+			t.Errorf("wrong error: got %v, want %v", err, context.Canceled)
+		}
+	}
+	mb := ts.fm.NewMatcherBackend()
+	defer mb.Close()
+
+	logs, err := search(context.Background(), mb)
+	if err != nil {
+		t.Fatalf("Log search error: %v", err)
+	}
+	if len(logs) < 20 {
+		t.Fatalf("only %d logs match, too few for this test", len(logs))
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	lb := &cancelLogBackend{MatcherBackend: mb, cancel: cancel}
+	_, err = search(ctx, lb)
+	checkErr(err)
+	// Each of the four workers can be reading one log when the context is cancelled.
+	if n := lb.reads.Load(); n > 4 {
+		t.Errorf("read %d logs after cancellation, want at most 4", n)
+	}
+
+	ctx, cancel = context.WithCancel(context.Background())
+	defer cancel()
+	rb := &cancelRowBackend{MatcherBackend: mb, cancel: cancel}
+	_, err = search(ctx, rb)
+	checkErr(err)
+	if n := rb.extReads.Load(); n != 0 {
+		t.Errorf("read rows of the next layer %d times after cancellation", n)
 	}
 }

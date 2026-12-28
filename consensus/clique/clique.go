@@ -233,6 +233,21 @@ func ecrecover(header *types.Header, sigcache *sigLRU) (common.Address, error) {
 	return signer, nil
 }
 
+// secp256k1HalfN is half the order of the secp256k1 curve, rounded down.
+var secp256k1HalfN = new(big.Int).Rsh(crypto.S256().Params().N, 1)
+
+// HasStrictSeal reports whether the s value of a header's seal is in the lower
+// half of the curve order, the form the signer produces and EIP-2 requires of
+// transactions. It does not check the seal otherwise: a header too short to
+// carry one passes, header verification rejects it.
+func HasStrictSeal(header *types.Header) bool {
+	if len(header.Extra) < extraSeal {
+		return true
+	}
+	seal := header.Extra[len(header.Extra)-extraSeal:]
+	return new(big.Int).SetBytes(seal[32:64]).Cmp(secp256k1HalfN) <= 0
+}
+
 // Clique is the proof-of-authority consensus engine proposed to support the
 // Ethereum testnet following the Ropsten attacks.
 type Clique struct {
@@ -557,7 +572,13 @@ func (c *Clique) verifyHeader(chain consensus.ChainHeaderReader, header *types.H
 	} else if header.RequestsHash != nil {
 		return fmt.Errorf("invalid requestsHash: have %x, expected nil pre-prague", *header.RequestsHash)
 	}
-	// SlotNumber tracks beacon slots and is never populated on clique.
+	// Clique produces no block access list, and SlotNumber tracks beacon slots:
+	// neither is ever populated on clique, and the seal hash covers neither.
+	// This does not change with Amsterdam: nothing on the clique path computes
+	// the values, so requiring the fields would accept any value in them.
+	if header.BlockAccessListHash != nil {
+		return fmt.Errorf("invalid blockAccessListHash: have %x, expected nil on clique", *header.BlockAccessListHash)
+	}
 	if header.SlotNumber != nil {
 		return fmt.Errorf("invalid slotNumber: have %d, expected nil on clique", *header.SlotNumber)
 	}
@@ -1953,7 +1974,9 @@ func encodeSigHeader(w io.Writer, header *types.Header) {
 	if header.RequestsHash != nil {
 		enc = append(enc, header.RequestsHash)
 	}
-	// SlotNumber stays out of the seal hash; verifyHeader rejects non-nil SlotNumber on clique.
+	// BlockAccessListHash and SlotNumber stay out of the seal hash; verifyHeader
+	// rejects both when non-nil on clique. A field added to types.Header has to be
+	// either sealed here or rejected there.
 	if err := rlp.Encode(w, enc); err != nil {
 		panic("can't encode: " + err.Error())
 	}

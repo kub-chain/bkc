@@ -164,6 +164,12 @@ func (h *Header) SanityCheck() error {
 	return nil
 }
 
+// EmptyWithdrawalsHash returns true if the header commits to an empty withdrawals
+// list, as opposed to having no withdrawals hash at all.
+func (h *Header) EmptyWithdrawalsHash() bool {
+	return h.WithdrawalsHash != nil && *h.WithdrawalsHash == EmptyWithdrawalsHash
+}
+
 // EmptyBody returns true if there is no additional 'body' to complete the header
 // that is: no transactions, no uncles and no withdrawals.
 func (h *Header) EmptyBody() bool {
@@ -506,6 +512,19 @@ func (b *Block) WithSeal(header *Header) *Block {
 		uncles:       b.uncles,
 		withdrawals:  b.withdrawals,
 		accessList:   b.accessList,
+	}
+}
+
+// WithWithdrawals returns a copy of the block with the given withdrawals list.
+func (b *Block) WithWithdrawals(withdrawals []*Withdrawal) *Block {
+	return &Block{
+		header:       b.header,
+		transactions: b.transactions,
+		uncles:       b.uncles,
+		withdrawals:  slices.Clone(withdrawals),
+		accessList:   b.accessList,
+		ReceivedAt:   b.ReceivedAt,
+		ReceivedFrom: b.ReceivedFrom,
 	}
 }
 
