@@ -146,6 +146,10 @@ type chainSyncer struct {
 	// take. Only used from loop()'s goroutine.
 	farHeadWarned time.Time
 
+	// ahead holds the peers whose head was ahead of the local clock, and until
+	// when they are tried after the others.
+	ahead map[string]time.Time
+
 	// trustedOnline, if set, replaces the connected peer scan in
 	// trustedConnected. Tests use it.
 	trustedOnline func() bool
@@ -176,6 +180,21 @@ func (cs *chainSyncer) passOver(id string) {
 		cs.penalized = make(map[string]time.Time)
 	}
 	cs.penalized[id] = time.Now().Add(syncPenalty)
+}
+
+// tryLast has a peer tried after the others for syncPenalty. Its head may still
+// be valid, but peers with such heads must not use up every check.
+func (cs *chainSyncer) tryLast(id string) {
+	if cs.ahead == nil {
+		cs.ahead = make(map[string]time.Time)
+	}
+	now := time.Now()
+	for p, until := range cs.ahead {
+		if now.After(until) {
+			delete(cs.ahead, p)
+		}
+	}
+	cs.ahead[id] = now.Add(syncPenalty)
 }
 
 // isPenalized reports whether a peer is passed over as a sync candidate.
@@ -297,7 +316,7 @@ func (cs *chainSyncer) startSync() {
 	// target below.
 	// Trusted peers go first, heaviest first among them: while one is
 	// connected, only they can set a target too far ahead to verify.
-	trustedFirst(peers, (*eth.Peer).Trusted)
+	cs.order(peers)
 	if cs.skeletonStarted && cs.extendSkeleton(peers[0], true) {
 		return
 	}
@@ -355,6 +374,7 @@ func (cs *chainSyncer) startSync() {
 			// next wakeup.
 			if errors.Is(err, consensus.ErrFutureBlock) {
 				log.Debug("Chain syncer: head not usable yet", "peer", peer.ID(), "number", header.Number, "err", err)
+				cs.tryLast(peer.ID())
 				continue
 			}
 			log.Debug("Chain syncer: implausible head, dropping peer", "peer", peer.ID(), "number", header.Number, "td", td, "err", err)
@@ -429,15 +449,22 @@ func (cs *chainSyncer) checkHead(src headerSource, header *types.Header, td *big
 	return cs.checkUnlinkedHead(src, header, td, vouched)
 }
 
-// trustedFirst moves the trusted peers to the front of peers, keeping the
-// order within the trusted and within the other peers. Given peers heaviest
-// first, the heaviest trusted peer comes first.
-func trustedFirst(peers []*eth.Peer, trusted func(*eth.Peer) bool) {
+// order sorts peers, given heaviest first, into the order to try them in:
+// trusted peers first, and among both kinds the ones to try last at the end.
+func (cs *chainSyncer) order(peers []*eth.Peer) {
+	now := time.Now()
+	moveFirst(peers, func(p *eth.Peer) bool { return !now.Before(cs.ahead[p.ID()]) })
+	moveFirst(peers, (*eth.Peer).Trusted)
+}
+
+// moveFirst moves the peers that first accepts to the front of peers, keeping
+// the order within them and within the other peers.
+func moveFirst(peers []*eth.Peer, first func(*eth.Peer) bool) {
 	slices.SortStableFunc(peers, func(a, b *eth.Peer) int {
-		switch ta, tb := trusted(a), trusted(b); {
-		case ta == tb:
+		switch fa, fb := first(a), first(b); {
+		case fa == fb:
 			return 0
-		case ta:
+		case fa:
 			return -1
 		default:
 			return 1
@@ -630,7 +657,7 @@ func (cs *chainSyncer) feedSkeletonHead() {
 	if len(peers) == 0 {
 		return
 	}
-	trustedFirst(peers, (*eth.Peer).Trusted)
+	cs.order(peers)
 	cs.extendSkeleton(peers[0], false) // the heaviest trusted peer, if any
 }
 
@@ -693,6 +720,7 @@ func (cs *chainSyncer) extendSkeleton(best *eth.Peer, strict bool) bool {
 		headers, err = cs.usableHeaders(headers)
 		if errors.Is(err, consensus.ErrFutureBlock) {
 			log.Debug("Skeleton extend: headers not usable yet", "peer", best.ID(), "err", err)
+			cs.tryLast(best.ID())
 			return false
 		}
 		if err != nil {

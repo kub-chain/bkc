@@ -290,7 +290,7 @@ func TestSyncTrustedFirst(t *testing.T) {
 			trusted[id] = true
 		}
 		got := slices.Clone(peers) // heaviest first: 0, 1, 2, 3, 4
-		trustedFirst(got, func(p *eth.Peer) bool { return trusted[p.Node().ID()[0]] })
+		moveFirst(got, func(p *eth.Peer) bool { return trusted[p.Node().ID()[0]] })
 		if !slices.Equal(ids(got), tt.want) {
 			t.Errorf("trusted %v: order %v, want %v", tt.trusted, ids(got), tt.want)
 		}
@@ -468,14 +468,17 @@ func TestSyncSlowClock(t *testing.T) {
 // the clock.
 type clockEngine struct{ longExtraEngine }
 
-func (clockEngine) VerifyHeaders(chain consensus.ChainHeaderReader, headers []*types.Header) (chan<- struct{}, <-chan error) {
+func (clockEngine) VerifyHeader(chain consensus.ChainHeaderReader, header *types.Header) error {
+	if header.Time > uint64(time.Now().Unix()) {
+		return consensus.ErrFutureBlock
+	}
+	return nil
+}
+
+func (e clockEngine) VerifyHeaders(chain consensus.ChainHeaderReader, headers []*types.Header) (chan<- struct{}, <-chan error) {
 	results := make(chan error, len(headers))
 	for _, h := range headers {
-		if h.Time > uint64(time.Now().Unix()) {
-			results <- consensus.ErrFutureBlock
-		} else {
-			results <- nil
-		}
+		results <- e.VerifyHeader(chain, h)
 	}
 	return make(chan struct{}), results
 }
