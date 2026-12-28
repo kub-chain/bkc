@@ -1233,3 +1233,56 @@ func TestPropagatedBlockWithoutWithdrawals(t *testing.T) {
 		}
 	}
 }
+
+// TestHeldBlockWithoutWithdrawals checks that a held block that arrived without a
+// withdrawals list is relayed and imported with the empty list its header commits
+// to, once a block built on it arrives.
+func TestHeldBlockWithoutWithdrawals(t *testing.T) {
+	build := func(parent *types.Block) *types.Block {
+		header := &types.Header{
+			ParentHash: parent.Hash(),
+			Number:     new(big.Int).Add(parent.Number(), common.Big1),
+			Difficulty: big.NewInt(1),
+			GasLimit:   parent.GasLimit(),
+			Time:       parent.Time() + 1,
+		}
+		return types.NewBlock(header, &types.Body{Withdrawals: []*types.Withdrawal{}}, nil, trie.NewStackTrie(nil))
+	}
+	held := build(genesis)
+	child := build(held)
+
+	relayed := make(chan *types.Block, 4)
+	tester := &fetcherTester{
+		hashes:  []common.Hash{genesis.Hash()},
+		headers: map[common.Hash]*types.Header{genesis.Hash(): genesis.Header()},
+		blocks:  map[common.Hash]*types.Block{genesis.Hash(): genesis},
+		drops:   make(map[string]bool),
+	}
+	tester.fetcher = NewBlockFetcher(false, tester.getHeader, tester.getBlock, tester.verifyHeader, func(block *types.Block, propagate bool) {
+		if propagate {
+			relayed <- block
+		}
+	}, tester.chainHeight, tester.insertHeaders, tester.insertChain, tester.dropPeer)
+	tester.fetcher.HoldBlocks(func(h *types.Header) bool { return h.Hash() == held.Hash() }, func([]*types.Header) error { return nil })
+	tester.fetcher.Start()
+	defer tester.fetcher.Stop()
+
+	for _, block := range []*types.Block{held, child} {
+		if err := tester.fetcher.Enqueue("valid", types.NewBlockWithHeader(block.Header())); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, want := range []*types.Block{held, child} {
+		select {
+		case have := <-relayed:
+			if have.Hash() != want.Hash() || have.Withdrawals() == nil {
+				t.Fatalf("relayed block %d with withdrawals %v, want block %d with an empty list", have.Number(), have.Withdrawals(), want.Number())
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("block %d not relayed", want.Number())
+		}
+	}
+	if have := tester.getBlock(held.Hash()); have == nil || have.Withdrawals() == nil {
+		t.Fatal("held block not imported with an empty withdrawals list")
+	}
+}
