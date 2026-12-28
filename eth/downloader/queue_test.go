@@ -480,3 +480,55 @@ func (n *network) headers(from int) []*types.Header {
 	}
 	return hdrs
 }
+
+// Tests that a delivered body without a withdrawals list counts as one with an
+// empty list, and only when that is what the header commits to.
+func TestDeliverBodyWithoutWithdrawals(t *testing.T) {
+	tx := types.NewTx(&types.LegacyTx{Nonce: 1, Gas: 21000, GasPrice: big.NewInt(1), Value: big.NewInt(1)})
+	txs, err := rlp.EncodeToRawList([]*types.Transaction{tx})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherHash := common.Hash{0x01}
+
+	for _, tt := range []struct {
+		withdrawalsHash *common.Hash
+		accepted        int
+		present         bool
+	}{
+		{&types.EmptyWithdrawalsHash, 1, true},
+		{&otherHash, 0, false},
+		{nil, 1, false},
+	} {
+		header := &types.Header{
+			Number:          big.NewInt(1),
+			Difficulty:      big.NewInt(1),
+			TxHash:          types.DeriveSha(types.Transactions{tx}, trie.NewStackTrie(nil)),
+			UncleHash:       types.EmptyUncleHash,
+			WithdrawalsHash: tt.withdrawalsHash,
+		}
+		q := newQueue(10, 10)
+		q.Prepare(1, FullSync)
+		q.Schedule([]*types.Header{header}, []common.Hash{header.Hash()}, 1)
+		q.ReserveBodies(dummyPeer("peer"), 1)
+
+		accepted, err := q.DeliverBodies("peer", eth.BlockBodyHashes{
+			TransactionRoots: []common.Hash{header.TxHash},
+			UncleHashes:      []common.Hash{header.UncleHash},
+			WithdrawalRoots:  make([]common.Hash, 1),
+		}, []eth.BlockBody{{Transactions: txs}})
+		if accepted != tt.accepted {
+			t.Fatalf("withdrawals hash %v: accepted %d bodies, want %d (%v)", tt.withdrawalsHash, accepted, tt.accepted, err)
+		}
+		if accepted == 0 {
+			continue
+		}
+		results := q.Results(false)
+		if len(results) != 1 {
+			t.Fatalf("withdrawals hash %v: have %d results, want 1", tt.withdrawalsHash, len(results))
+		}
+		if present := results[0].Withdrawals != nil; present != tt.present {
+			t.Fatalf("withdrawals hash %v: list present %v, want %v", tt.withdrawalsHash, present, tt.present)
+		}
+	}
+}
