@@ -24,6 +24,7 @@ import (
 	mrand "math/rand"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/params"
@@ -34,6 +35,9 @@ import (
 type ForkChoiceReader interface {
 	// Config retrieves the header chain's chain configuration.
 	Config() *params.ChainConfig
+
+	// Engine retrieves the chain's consensus engine.
+	Engine() consensus.Engine
 
 	// GetTd returns the total difficulty of a local block.
 	GetTd(common.Hash, uint64) *big.Int
@@ -73,7 +77,9 @@ func NewForkChoice(chainReader ForkChoiceReader, preserve func(header *types.Hea
 // based on the given external header and local canonical chain.
 // In the td mode, the new head is chosen if the corresponding
 // total difficulty is higher. In the extern mode, the trusted
-// header is always selected as the head.
+// header is always selected as the head. If both the total difficulty and the
+// number are equal, the lower hash wins between two blocks of one clique signer,
+// and the choice is random otherwise.
 func (f *ForkChoice) ReorgNeeded(current *types.Header, extern *types.Header) (bool, error) {
 	var (
 		localTD  = f.chain.GetTd(current.Hash(), current.Number.Uint64())
@@ -103,6 +109,11 @@ func (f *ForkChoice) ReorgNeeded(current *types.Header, extern *types.Header) (b
 	if externNum < localNum {
 		reorg = true
 	} else if externNum == localNum {
+		// Two blocks of one signer: take the lower hash, so that every node
+		// settles on the same block whatever order they arrived in.
+		if f.sameSigner(current, extern) {
+			return extern.Hash().Cmp(current.Hash()) < 0, nil
+		}
 		var currentPreserve, externPreserve bool
 		if f.preserve != nil {
 			currentPreserve, externPreserve = f.preserve(current), f.preserve(extern)
@@ -110,4 +121,23 @@ func (f *ForkChoice) ReorgNeeded(current *types.Header, extern *types.Header) (b
 		reorg = !currentPreserve && (externPreserve || f.rand.Float64() < 0.5)
 	}
 	return reorg, nil
+}
+
+// sameSigner reports whether one clique signer sealed both headers. It compares
+// the signers recovered from the seals rather than the coinbases, as the
+// coinbase of an in-turn block may be another account before Zurich. A header
+// without a recoverable seal, such as genesis, matches nothing.
+func (f *ForkChoice) sameSigner(a, b *types.Header) bool {
+	if f.chain.Config().Clique == nil {
+		return false
+	}
+	signerA, err := f.chain.Engine().Author(a)
+	if err != nil {
+		return false
+	}
+	signerB, err := f.chain.Engine().Author(b)
+	if err != nil {
+		return false
+	}
+	return signerA == signerB
 }

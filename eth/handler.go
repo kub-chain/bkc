@@ -539,6 +539,12 @@ func (h *handler) BroadcastBlock(block *types.Block, propagate bool) {
 	peers := h.peers.peersWithoutBlock(hash)
 
 	if propagate {
+		// Only the header is verified at this point, so check here that the
+		// withdrawals in the body are the ones it commits to.
+		if !withdrawalsMatchHeader(block) {
+			log.Debug("Not propagating block with mismatched withdrawals", "number", block.NumberU64(), "hash", hash)
+			return
+		}
 		// TD is the fork-choice authority on these CL-less PoSA chains, so send it
 		// with the block: receivers update peerWithHighestTD from it. The block is
 		// not imported yet, so compute its TD from the parent
@@ -562,6 +568,16 @@ func (h *handler) BroadcastBlock(block *types.Block, propagate bool) {
 		}
 		log.Trace("Announced block", "hash", hash, "recipients", len(peers), "duration", common.PrettyDuration(time.Since(block.ReceivedAt)))
 	}
+}
+
+// withdrawalsMatchHeader reports whether the block has no withdrawals list when
+// its header has no withdrawals hash, and an empty list otherwise. Clique blocks
+// never carry withdrawals.
+func withdrawalsMatchHeader(block *types.Block) bool {
+	if block.Header().WithdrawalsHash == nil {
+		return block.Withdrawals() == nil
+	}
+	return block.Header().EmptyWithdrawalsHash() && block.Withdrawals() != nil && len(block.Withdrawals()) == 0
 }
 
 // minedBroadcastLoop subscribes to chain-head events and propagates new heads

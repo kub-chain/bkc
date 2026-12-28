@@ -138,6 +138,7 @@ func (bc *BlockChain) GetBodyRLP(hash common.Hash) rlp.RawValue {
 	if len(body) == 0 {
 		return nil
 	}
+	body = bc.completeBodyRLP(hash, number, body)
 	// Cache the found body for next time and return
 	bc.bodyRLPCache.Add(hash, body)
 	return body
@@ -165,6 +166,34 @@ func (bc *BlockChain) HasFastBlock(hash common.Hash, number uint64) bool {
 	return rawdb.HasReceipts(bc.db, hash, number)
 }
 
+// completeBodyRLP appends the empty withdrawals list to a body that was stored
+// without one while its header commits to it. Peers do not accept the body
+// otherwise. Blocks before London cannot have a withdrawals hash, so the header
+// is not read for them.
+func (bc *BlockChain) completeBodyRLP(hash common.Hash, number uint64, body rlp.RawValue) rlp.RawValue {
+	if !bc.chainConfig.IsLondon(new(big.Int).SetUint64(number)) {
+		return body
+	}
+	content, _, err := rlp.SplitList(body)
+	if err != nil {
+		return body
+	}
+	// Transactions and uncles only, the withdrawals are the third item.
+	if items, err := rlp.CountValues(content); err != nil || items != 2 {
+		return body
+	}
+	header := bc.GetHeader(hash, number)
+	if header == nil || !header.EmptyWithdrawalsHash() {
+		return body
+	}
+	w := rlp.NewEncoderBuffer(nil)
+	list := w.List()
+	w.Write(content)
+	w.Write(rlp.EmptyList)
+	w.ListEnd(list)
+	return w.ToBytes()
+}
+
 // GetBlock retrieves a block from the database by hash and number,
 // caching it if found.
 func (bc *BlockChain) GetBlock(hash common.Hash, number uint64) *types.Block {
@@ -175,6 +204,10 @@ func (bc *BlockChain) GetBlock(hash common.Hash, number uint64) *types.Block {
 	block := rawdb.ReadBlock(bc.db, hash, number)
 	if block == nil {
 		return nil
+	}
+	// The block may be stored without the empty withdrawals list its header commits to.
+	if block.Withdrawals() == nil && block.Header().EmptyWithdrawalsHash() {
+		block = block.WithWithdrawals([]*types.Withdrawal{})
 	}
 	// Cache the found block for next time and return
 	bc.blockCache.Add(block.Hash(), block)

@@ -923,6 +923,11 @@ func (f *BlockFetcher) finish(peer string, block *types.Block, err error) {
 func (f *BlockFetcher) importBlocks(peer string, block *types.Block) {
 	hash := block.Hash()
 
+	// The encoding allows the withdrawals list to be left out. Fill in the empty
+	// list the header commits to, so the block is relayed and stored complete.
+	if block.Withdrawals() == nil && block.Header().EmptyWithdrawalsHash() {
+		block = block.WithWithdrawals([]*types.Withdrawal{})
+	}
 	ancestors := f.heldAncestors(block)
 	if f.hold != nil && f.hold(block.Header()) {
 		// Not on a goroutine: the block built on it may be next in the queue.

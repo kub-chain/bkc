@@ -442,3 +442,47 @@ func TestNewBlockStrictSeal(t *testing.T) {
 		t.Fatalf("head %x, want the block built on the one without a strict seal", head)
 	}
 }
+
+// Tests that only blocks whose withdrawals match the header are propagated.
+func TestBroadcastBlockWithdrawals(t *testing.T) {
+	handler := newTestHandler(ethconfig.FullSync)
+	defer handler.close()
+
+	for _, tt := range []struct {
+		name            string
+		withdrawalsHash *common.Hash
+		withdrawals     []*types.Withdrawal
+		want            bool
+	}{
+		{"hash and empty list", &types.EmptyWithdrawalsHash, []*types.Withdrawal{}, true},
+		{"hash and no list", &types.EmptyWithdrawalsHash, nil, false},
+		{"hash and other list", &types.EmptyWithdrawalsHash, []*types.Withdrawal{{Index: 1}}, false},
+		{"no hash and no list", nil, nil, true},
+		{"no hash and empty list", nil, []*types.Withdrawal{}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			local, remote := p2p.MsgPipe()
+			defer local.Close()
+			defer remote.Close()
+
+			peer := eth.NewPeer(eth.ETH66, p2p.NewPeer(enode.ID{1}, "", nil), local, handler.txpool, handler.chain.Config())
+			defer peer.Close()
+			if err := handler.handler.peers.registerPeer(peer, nil); err != nil {
+				t.Fatal(err)
+			}
+			defer handler.handler.peers.unregisterPeer(peer.ID())
+
+			block := types.NewBlockWithHeader(&types.Header{
+				ParentHash:      handler.chain.Genesis().Hash(),
+				Number:          big.NewInt(1),
+				Difficulty:      big.NewInt(1),
+				WithdrawalsHash: tt.withdrawalsHash,
+			}).WithBody(types.Body{Withdrawals: tt.withdrawals})
+			handler.handler.BroadcastBlock(block, true)
+
+			if have := peer.KnownBlock(block.Hash()); have != tt.want {
+				t.Fatalf("block propagated: have %v, want %v", have, tt.want)
+			}
+		})
+	}
+}
