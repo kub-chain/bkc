@@ -60,6 +60,11 @@ const (
 	// over as a sync candidate, also after it reconnects.
 	syncPenalty = time.Minute
 
+	// tryLastTime is how long a peer whose head was ahead of the local clock is
+	// tried after the others. Checking one that answers slowly can take a minute,
+	// so this has to be long enough to get past many of them.
+	tryLastTime = time.Hour
+
 	// farHeadWarnInterval is how often startSync warns that the heads it is
 	// untrusted peers offer are too far ahead to take while a trusted peer is
 	// connected.
@@ -182,8 +187,9 @@ func (cs *chainSyncer) passOver(id string) {
 	cs.penalized[id] = time.Now().Add(syncPenalty)
 }
 
-// tryLast has a peer tried after the others for syncPenalty. Its head may still
-// be valid, but peers with such heads must not use up every check.
+// tryLast has a peer tried after the others for tryLastTime, or until its head
+// passes a check. Its head may still be valid, but peers with such heads must not
+// use up every check.
 func (cs *chainSyncer) tryLast(id string) {
 	if cs.ahead == nil {
 		cs.ahead = make(map[string]time.Time)
@@ -194,7 +200,7 @@ func (cs *chainSyncer) tryLast(id string) {
 			delete(cs.ahead, p)
 		}
 	}
-	cs.ahead[id] = now.Add(syncPenalty)
+	cs.ahead[id] = now.Add(tryLastTime)
 }
 
 // isPenalized reports whether a peer is passed over as a sync candidate.
@@ -381,6 +387,7 @@ func (cs *chainSyncer) startSync() {
 			cs.penalize(peer.ID())
 			continue
 		}
+		delete(cs.ahead, peer.ID())
 		log.Info("Initiating chain sync", "peer", peer.ID(), "trusted", peer.Trusted(), "head", header.Number, "to", target.Number, "td", td)
 		if err := h.downloader.BeaconSync(target, nil); err != nil {
 			log.Debug("Chain syncer: BeaconSync trigger failed", "err", err)
