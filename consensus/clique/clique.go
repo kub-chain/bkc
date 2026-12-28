@@ -233,6 +233,21 @@ func ecrecover(header *types.Header, sigcache *sigLRU) (common.Address, error) {
 	return signer, nil
 }
 
+// secp256k1HalfN is half the order of the secp256k1 curve, rounded down.
+var secp256k1HalfN = new(big.Int).Rsh(crypto.S256().Params().N, 1)
+
+// HasStrictSeal reports whether the s value of a header's seal is in the lower
+// half of the curve order, the form the signer produces and EIP-2 requires of
+// transactions. It does not check the seal otherwise: a header too short to
+// carry one passes, header verification rejects it.
+func HasStrictSeal(header *types.Header) bool {
+	if len(header.Extra) < extraSeal {
+		return true
+	}
+	seal := header.Extra[len(header.Extra)-extraSeal:]
+	return new(big.Int).SetBytes(seal[32:64]).Cmp(secp256k1HalfN) <= 0
+}
+
 // Clique is the proof-of-authority consensus engine proposed to support the
 // Ethereum testnet following the Ropsten attacks.
 type Clique struct {

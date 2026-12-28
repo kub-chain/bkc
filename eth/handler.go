@@ -30,6 +30,7 @@ import (
 
 	"github.com/dchest/siphash"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus/clique"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/txpool"
@@ -223,7 +224,18 @@ func newHandler(config *handlerConfig) (*handler, error) {
 		h.chain.InsertChain,
 		h.removePeer,
 	)
+	h.blockFetcher.HoldBlocks(
+		func(header *types.Header) bool { return !h.strictSeal(header) },
+		h.chainSync.verifyHeaders,
+	)
 	return h, nil
+}
+
+// strictSeal reports whether the seal of a new block has the form this node
+// takes from peers. Only Clique headers carry a seal. Other blocks are taken once
+// the chain has been built on them, see BlockFetcher.HoldBlocks and strictTip.
+func (h *handler) strictSeal(header *types.Header) bool {
+	return h.chain.Config().Clique == nil || clique.HasStrictSeal(header)
 }
 
 // protoTracker tracks the number of active protocol handlers.

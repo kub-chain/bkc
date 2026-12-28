@@ -330,3 +330,39 @@ func TestVerifyHeaderFutureDrift(t *testing.T) {
 		}
 	}
 }
+
+// TestHasStrictSeal checks the form of the seal: the one the signer produces is
+// strict, the one with s in the upper half of the curve order is not.
+func TestHasStrictSeal(t *testing.T) {
+	key, _ := crypto.GenerateKey()
+	for i := int64(1); i <= 20; i++ {
+		header := &types.Header{Number: big.NewInt(i), Difficulty: big.NewInt(2), Extra: make([]byte, extraVanity+extraSeal)}
+		sig, err := crypto.Sign(SealHash(header).Bytes(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		copy(header.Extra[extraVanity:], sig)
+		if !HasStrictSeal(header) {
+			t.Fatalf("block %d: seal of the signer not strict", i)
+		}
+		s := header.Extra[extraVanity+32 : extraVanity+64]
+		new(big.Int).Sub(crypto.S256().Params().N, new(big.Int).SetBytes(s)).FillBytes(s)
+		if HasStrictSeal(header) {
+			t.Fatalf("block %d: seal with s in the upper half strict", i)
+		}
+	}
+	// The boundary, and a header without room for a seal.
+	header := &types.Header{Extra: make([]byte, extraVanity+extraSeal)}
+	s := header.Extra[extraVanity+32 : extraVanity+64]
+	secp256k1HalfN.FillBytes(s)
+	if !HasStrictSeal(header) {
+		t.Error("s of half the curve order not strict")
+	}
+	new(big.Int).Add(secp256k1HalfN, big.NewInt(1)).FillBytes(s)
+	if HasStrictSeal(header) {
+		t.Error("s just above half the curve order strict")
+	}
+	if !HasStrictSeal(&types.Header{Extra: make([]byte, extraSeal-1)}) {
+		t.Error("header without a seal not left to header verification")
+	}
+}
