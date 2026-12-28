@@ -39,8 +39,15 @@ type fakePoSA struct {
 	sys common.Address
 }
 
+// Process applies the PoSA rules only to an engine with the whole interface.
+var _ consensus.PoSA = (*fakePoSA)(nil)
+
 func (f *fakePoSA) IsSystemTransaction(tx *types.Transaction, _ *types.Header, _ consensus.ChainHeaderReader) (bool, error) {
 	return tx.To() != nil && *tx.To() == f.sys, nil
+}
+
+func (f *fakePoSA) IsCoinbaseSystemCall(*types.Transaction, *types.Header, consensus.ChainHeaderReader) bool {
+	return false
 }
 
 func (f *fakePoSA) IsInturn(consensus.ChainHeaderReader, *types.Header, common.Address) bool {
@@ -58,9 +65,10 @@ type posaChain struct {
 func (c *posaChain) Engine() consensus.Engine    { return c.engine }
 func (c *posaChain) Config() *params.ChainConfig { return c.config }
 
-// TestProcessSystemTxOrder checks that Process rejects a PoSA block with a user
-// tx after a system tx: such a block executes the user tx first, so receipts
-// matched back by position would land on the wrong tx.
+// TestProcessSystemTxOrder checks that, from Zurich, Process rejects a PoSA block
+// with a user tx after a system tx, and still accepts one before Zurich. Such a
+// block executes the user tx first, so receipts matched back by position would
+// land on the wrong tx.
 func TestProcessSystemTxOrder(t *testing.T) {
 	var (
 		key, _ = crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
@@ -90,25 +98,32 @@ func TestProcessSystemTxOrder(t *testing.T) {
 	}
 	defer chain.Stop()
 
-	posaConfig := *config
-	posaConfig.ChaophrayaBlock = big.NewInt(0)
-	processor := NewStateProcessor(&posaChain{
-		BlockChain: chain,
-		engine:     &fakePoSA{Engine: ethash.NewFaker(), sys: sys},
-		config:     &posaConfig,
-	})
+	// The test block is number 1.
+	newProcessor := func(zurich int64) *StateProcessor {
+		posaConfig := *config
+		posaConfig.ChaophrayaBlock = big.NewInt(0)
+		posaConfig.ZurichBlock = &params.ZurichConfig{Block: big.NewInt(zurich), Period: 1}
+		return NewStateProcessor(&posaChain{
+			BlockChain: chain,
+			engine:     &fakePoSA{Engine: ethash.NewFaker(), sys: sys},
+			config:     &posaConfig,
+		})
+	}
 
 	user := types.MustSignNewTx(key, signer, &types.LegacyTx{Nonce: 0, To: &common.Address{0xaa}, Gas: params.TxGas, GasPrice: big.NewInt(1), Value: big.NewInt(1)})
 	system := types.MustSignNewTx(key, signer, &types.LegacyTx{Nonce: 1, To: &sys, Gas: 100_000, GasPrice: big.NewInt(0)})
 
 	genesis := chain.Genesis()
 	for _, tt := range []struct {
-		name string
-		txs  []*types.Transaction
-		want error
+		name   string
+		zurich int64
+		txs    []*types.Transaction
+		want   error
 	}{
-		{"system tx last", []*types.Transaction{user, system}, nil},
-		{"system tx first", []*types.Transaction{system, user}, ErrSystemTxNotLast},
+		{"zurich, system tx last", 1, []*types.Transaction{user, system}, nil},
+		{"zurich, system tx first", 1, []*types.Transaction{system, user}, ErrSystemTxNotLast},
+		{"before zurich, system tx last", 2, []*types.Transaction{user, system}, nil},
+		{"before zurich, system tx first", 2, []*types.Transaction{system, user}, nil},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			header := &types.Header{
@@ -124,7 +139,7 @@ func TestProcessSystemTxOrder(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = processor.Process(context.Background(), block, statedb, vm.Config{})
+			_, err = newProcessor(tt.zurich).Process(context.Background(), block, statedb, vm.Config{})
 			if !errors.Is(err, tt.want) {
 				t.Fatalf("Process: err = %v, want %v", err, tt.want)
 			}

@@ -34,7 +34,7 @@ var (
 	ErrBlockOversized = errors.New("block RLP-encoded size exceeds maximum")
 
 	// ErrSystemTxNotLast is returned if a PoSA block places a user transaction
-	// after a system transaction. System txs must all come last.
+	// after a system transaction. From Zurich, system txs must all come last.
 	ErrSystemTxNotLast = errors.New("user transaction after system transaction")
 )
 
