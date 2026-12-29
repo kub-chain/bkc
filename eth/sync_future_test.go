@@ -19,12 +19,22 @@ import (
 
 // TestSyncFutureHeads checks that peers whose heads are ahead of the local clock
 // do not keep a node from syncing with the peers behind them, however many they
-// are.
+// are, also when the peer behind them was put last itself, before or after them.
 func TestSyncFutureHeads(t *testing.T) {
 	gspec := &core.Genesis{Config: params.TestChainConfig, Difficulty: big.NewInt(1), Timestamp: uint64(time.Now().Unix()) - 1000}
 	_, blocks, _ := core.GenerateChainWithGenesis(gspec, ethash.NewFullFaker(), 10, func(i int, b *core.BlockGen) { b.SetDifficulty(common.Big1) })
 
-	for _, started := range []bool{false, true} {
+	for _, tt := range []struct {
+		started bool
+		last    []byte // peers put last beforehand, in this order; 1 is the good one
+	}{
+		{started: false},
+		{started: true},
+		{started: false, last: []byte{1}},
+		{started: true, last: []byte{1}},
+		{started: false, last: []byte{2, 3, 4, 5, 6, 7, 8, 9, 1}},
+		{started: true, last: []byte{2, 3, 4, 5, 6, 7, 8, 9, 1}},
+	} {
 		db := rawdb.NewMemoryDatabase()
 		chain, err := core.NewBlockChain(db, gspec, clockEngine{longExtraEngine{ethash.NewFullFaker()}}, nil)
 		if err != nil {
@@ -102,7 +112,7 @@ func TestSyncFutureHeads(t *testing.T) {
 		}
 		add(1, all)
 		h.peers.peer(enode.ID{1}.String()).SetHead(real[len(real)-1].Hash(), weigh(localTd, real))
-		if !started {
+		if !tt.started {
 			if _, err := chain.InsertChain(blocks[3:4]); err != nil {
 				t.Fatal(err)
 			}
@@ -126,6 +136,9 @@ func TestSyncFutureHeads(t *testing.T) {
 			add(id, fake)
 		}
 
+		for _, id := range tt.last {
+			cs.tryLast(enode.ID{id}.String())
+		}
 		reached := 0
 		for call := 1; call <= 12 && reached == 0; call++ {
 			cs.startSync()
@@ -137,7 +150,7 @@ func TestSyncFutureHeads(t *testing.T) {
 			}
 		}
 		if reached == 0 || reached > 3 {
-			t.Errorf("skeleton started %v: real head targeted at call %d (0: never), want 3 at most", started, reached)
+			t.Errorf("skeleton started %v, put last %v: real head targeted at call %d (0: never), want 3 at most", tt.started, tt.last, reached)
 		}
 	}
 }

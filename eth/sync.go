@@ -457,10 +457,12 @@ func (cs *chainSyncer) checkHead(src headerSource, header *types.Header, td *big
 }
 
 // order sorts peers, given heaviest first, into the order to try them in:
-// trusted peers first, and among both kinds the ones to try last at the end.
+// trusted peers first, and among both kinds the ones to try last at the end. Of
+// those, the one put there first comes first, so that each gets its turn.
 func (cs *chainSyncer) order(peers []*eth.Peer) {
-	now := time.Now()
-	moveFirst(peers, func(p *eth.Peer) bool { return !now.Before(cs.ahead[p.ID()]) })
+	slices.SortStableFunc(peers, func(a, b *eth.Peer) int {
+		return cs.ahead[a.ID()].Compare(cs.ahead[b.ID()])
+	})
 	moveFirst(peers, (*eth.Peer).Trusted)
 }
 
