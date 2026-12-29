@@ -49,7 +49,7 @@ const (
 	// head. They are used if the head is not in strict form.
 	maxHeadersAboveHead = 16
 
-	// maxSyncCandidates is how many peers, heaviest first, startSync checks
+	// maxSyncCandidates is how many peers startSync checks, first in order first,
 	// before giving up until the next wakeup.
 	maxSyncCandidates = 4
 
@@ -60,8 +60,8 @@ const (
 	// over as a sync candidate, also after it reconnects.
 	syncPenalty = time.Minute
 
-	// tryLastTime is how long a peer whose head was ahead of the local clock is
-	// tried after the others. Checking one that answers slowly can take a minute,
+	// tryLastTime is how long a peer whose head was ahead of the local clock, or
+	// not in strict form, is tried after the others. Checking one that answers slowly can take a minute,
 	// so this has to be long enough to get past many of them.
 	tryLastTime = time.Hour
 
@@ -151,8 +151,8 @@ type chainSyncer struct {
 	// take. Only used from loop()'s goroutine.
 	farHeadWarned time.Time
 
-	// ahead holds the peers whose head was ahead of the local clock, and until
-	// when they are tried after the others.
+	// ahead holds the peers whose head was ahead of the local clock, or not in
+	// strict form, and until when they are tried after the others.
 	ahead map[string]time.Time
 
 	// trustedOnline, if set, replaces the connected peer scan in
@@ -194,13 +194,7 @@ func (cs *chainSyncer) tryLast(id string) {
 	if cs.ahead == nil {
 		cs.ahead = make(map[string]time.Time)
 	}
-	now := time.Now()
-	for p, until := range cs.ahead {
-		if now.After(until) {
-			delete(cs.ahead, p)
-		}
-	}
-	cs.ahead[id] = now.Add(tryLastTime)
+	cs.ahead[id] = time.Now().Add(tryLastTime)
 }
 
 // isPenalized reports whether a peer is passed over as a sync candidate.
@@ -320,14 +314,14 @@ func (cs *chainSyncer) startSync() {
 	// serves nothing above the skeleton head, or the immediate child of the
 	// skeleton head is rejected, fall through: its head is checked as a fresh
 	// target below.
-	// Trusted peers go first, heaviest first among them: while one is
-	// connected, only they can set a target too far ahead to verify.
+	// Trusted peers go first: while one is connected, only they can set a
+	// target too far ahead to verify.
 	cs.order(peers)
 	if cs.skeletonStarted && cs.extendSkeleton(peers[0], true) {
 		return
 	}
 
-	// Try the heaviest peers in turn. Nothing becomes a sync target before
+	// Try the peers in that order. Nothing becomes a sync target before
 	// checkHead has linked it to the local chain and verified it. Peers whose
 	// head failed a check recently are passed over and not counted.
 	deadline := time.Now().Add(maxSyncCheckTime)
@@ -360,6 +354,7 @@ func (cs *chainSyncer) startSync() {
 			tip := strictTip(headers, h.strictSeal)
 			if len(tip) == 0 {
 				log.Debug("Chain syncer: head not built on yet", "peer", peer.ID(), "number", header.Number)
+				cs.tryLast(peer.ID())
 				continue
 			}
 			header, td = tip[len(tip)-1], weigh(td, tip[1:])
@@ -460,6 +455,12 @@ func (cs *chainSyncer) checkHead(src headerSource, header *types.Header, td *big
 // trusted peers first, and among both kinds the ones to try last at the end. Of
 // those, the one put there first comes first, so that each gets its turn.
 func (cs *chainSyncer) order(peers []*eth.Peer) {
+	now := time.Now()
+	for p, until := range cs.ahead {
+		if now.After(until) {
+			delete(cs.ahead, p)
+		}
+	}
 	slices.SortStableFunc(peers, func(a, b *eth.Peer) int {
 		return cs.ahead[a.ID()].Compare(cs.ahead[b.ID()])
 	})
@@ -667,7 +668,7 @@ func (cs *chainSyncer) feedSkeletonHead() {
 		return
 	}
 	cs.order(peers)
-	cs.extendSkeleton(peers[0], false) // the heaviest trusted peer, if any
+	cs.extendSkeleton(peers[0], false) // the first peer in order, a trusted one if any
 }
 
 // extendSkeleton advances the beacon skeleton head by pulling the headers
