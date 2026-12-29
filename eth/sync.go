@@ -60,6 +60,11 @@ const (
 	// over as a sync candidate, also after it reconnects.
 	syncPenalty = time.Minute
 
+	// tryLastTime is how long a peer whose head was ahead of the local clock is
+	// tried after the others. Checking one that answers slowly can take a minute,
+	// so this has to be long enough to get past many of them.
+	tryLastTime = time.Hour
+
 	// farHeadWarnInterval is how often startSync warns that the heads it is
 	// untrusted peers offer are too far ahead to take while a trusted peer is
 	// connected.
@@ -146,6 +151,10 @@ type chainSyncer struct {
 	// take. Only used from loop()'s goroutine.
 	farHeadWarned time.Time
 
+	// ahead holds the peers whose head was ahead of the local clock, and until
+	// when they are tried after the others.
+	ahead map[string]time.Time
+
 	// trustedOnline, if set, replaces the connected peer scan in
 	// trustedConnected. Tests use it.
 	trustedOnline func() bool
@@ -176,6 +185,22 @@ func (cs *chainSyncer) passOver(id string) {
 		cs.penalized = make(map[string]time.Time)
 	}
 	cs.penalized[id] = time.Now().Add(syncPenalty)
+}
+
+// tryLast has a peer tried after the others for tryLastTime, or until its head
+// passes a check. Its head may still be valid, but peers with such heads must not
+// use up every check.
+func (cs *chainSyncer) tryLast(id string) {
+	if cs.ahead == nil {
+		cs.ahead = make(map[string]time.Time)
+	}
+	now := time.Now()
+	for p, until := range cs.ahead {
+		if now.After(until) {
+			delete(cs.ahead, p)
+		}
+	}
+	cs.ahead[id] = now.Add(tryLastTime)
 }
 
 // isPenalized reports whether a peer is passed over as a sync candidate.
@@ -297,7 +322,7 @@ func (cs *chainSyncer) startSync() {
 	// target below.
 	// Trusted peers go first, heaviest first among them: while one is
 	// connected, only they can set a target too far ahead to verify.
-	trustedFirst(peers, (*eth.Peer).Trusted)
+	cs.order(peers)
 	if cs.skeletonStarted && cs.extendSkeleton(peers[0], true) {
 		return
 	}
@@ -355,12 +380,14 @@ func (cs *chainSyncer) startSync() {
 			// next wakeup.
 			if errors.Is(err, consensus.ErrFutureBlock) {
 				log.Debug("Chain syncer: head not usable yet", "peer", peer.ID(), "number", header.Number, "err", err)
+				cs.tryLast(peer.ID())
 				continue
 			}
 			log.Debug("Chain syncer: implausible head, dropping peer", "peer", peer.ID(), "number", header.Number, "td", td, "err", err)
 			cs.penalize(peer.ID())
 			continue
 		}
+		delete(cs.ahead, peer.ID())
 		log.Info("Initiating chain sync", "peer", peer.ID(), "trusted", peer.Trusted(), "head", header.Number, "to", target.Number, "td", td)
 		if err := h.downloader.BeaconSync(target, nil); err != nil {
 			log.Debug("Chain syncer: BeaconSync trigger failed", "err", err)
@@ -429,15 +456,22 @@ func (cs *chainSyncer) checkHead(src headerSource, header *types.Header, td *big
 	return cs.checkUnlinkedHead(src, header, td, vouched)
 }
 
-// trustedFirst moves the trusted peers to the front of peers, keeping the
-// order within the trusted and within the other peers. Given peers heaviest
-// first, the heaviest trusted peer comes first.
-func trustedFirst(peers []*eth.Peer, trusted func(*eth.Peer) bool) {
+// order sorts peers, given heaviest first, into the order to try them in:
+// trusted peers first, and among both kinds the ones to try last at the end.
+func (cs *chainSyncer) order(peers []*eth.Peer) {
+	now := time.Now()
+	moveFirst(peers, func(p *eth.Peer) bool { return !now.Before(cs.ahead[p.ID()]) })
+	moveFirst(peers, (*eth.Peer).Trusted)
+}
+
+// moveFirst moves the peers that first accepts to the front of peers, keeping
+// the order within them and within the other peers.
+func moveFirst(peers []*eth.Peer, first func(*eth.Peer) bool) {
 	slices.SortStableFunc(peers, func(a, b *eth.Peer) int {
-		switch ta, tb := trusted(a), trusted(b); {
-		case ta == tb:
+		switch fa, fb := first(a), first(b); {
+		case fa == fb:
 			return 0
-		case ta:
+		case fa:
 			return -1
 		default:
 			return 1
@@ -471,8 +505,9 @@ func (cs *chainSyncer) trustedConnected() bool {
 
 // checkUnlinkedHead checks a head whose parent is unknown to the local chain
 // and returns it as the sync target once it is linked through src and
-// verified. A head too far ahead for that is the target only if src is
-// vouched for.
+// verified. If it is ahead of the local clock, the target is the last header
+// below it that is not. A head too far ahead to verify is the target only if
+// src is vouched for.
 func (cs *chainSyncer) checkUnlinkedHead(src headerSource, header *types.Header, td *big.Int, vouched bool) (*types.Header, error) {
 	headers, anchorTd, err := cs.linkHead(src, header)
 	if errors.Is(err, errAncestryTooLong) {
@@ -488,10 +523,10 @@ func (cs *chainSyncer) checkUnlinkedHead(src headerSource, header *types.Header,
 	if td.Cmp(want) != 0 {
 		return nil, fmt.Errorf("td %v, want %v", td, want)
 	}
-	if err := cs.verifyHeaders(headers); err != nil {
+	if headers, err = cs.usableHeaders(headers); err != nil {
 		return nil, err
 	}
-	return header, nil
+	return headers[len(headers)-1], nil
 }
 
 // warnFarHead warns, at most every farHeadWarnInterval, that an untrusted
@@ -516,15 +551,40 @@ func weigh(td *big.Int, headers []*types.Header) *big.Int {
 // verifyHeaders verifies a contiguous run of headers whose first parent is in
 // the local chain.
 func (cs *chainSyncer) verifyHeaders(headers []*types.Header) error {
+	_, err := cs.countValid(headers)
+	return err
+}
+
+// countValid verifies like verifyHeaders and also returns how many headers are
+// valid before the one the error is about.
+func (cs *chainSyncer) countValid(headers []*types.Header) (int, error) {
 	chain := cs.handler.chain
 	abort, results := chain.Engine().VerifyHeaders(chain, headers)
 	defer close(abort)
 	for i := range headers {
 		if err := <-results; err != nil {
-			return fmt.Errorf("header %d: %w", headers[i].Number, err)
+			return i, fmt.Errorf("header %d: %w", headers[i].Number, err)
 		}
 	}
-	return nil
+	return len(headers), nil
+}
+
+// usableHeaders verifies like verifyHeaders, but cuts the headers where they get
+// ahead of the local clock. The first one that is may still be valid, and it says
+// nothing against the peer or the headers below it. As it is not verified, it
+// does not count as built on them either, so what is left ends in a seal in
+// strict form again. If nothing is left the error is ErrFutureBlock.
+func (cs *chainSyncer) usableHeaders(headers []*types.Header) ([]*types.Header, error) {
+	valid, err := cs.countValid(headers)
+	if errors.Is(err, consensus.ErrFutureBlock) {
+		if usable := strictTip(headers[:valid], cs.handler.strictSeal); len(usable) > 0 {
+			return usable, nil
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	return headers, nil
 }
 
 // linkHead pulls from src the headers between header and the local chain,
@@ -604,7 +664,7 @@ func (cs *chainSyncer) feedSkeletonHead() {
 	if len(peers) == 0 {
 		return
 	}
-	trustedFirst(peers, (*eth.Peer).Trusted)
+	cs.order(peers)
 	cs.extendSkeleton(peers[0], false) // the heaviest trusted peer, if any
 }
 
@@ -629,7 +689,8 @@ func (cs *chainSyncer) feedSkeletonHead() {
 // every later wakeup.
 //
 // When the skeleton head is in the local chain, the headers are linked to it
-// and verified first, and a peer serving invalid ones is dropped. Below that
+// and verified first, and a peer serving invalid ones is dropped. Ones ahead of
+// the local clock are left for a later wakeup. Below that
 // (a sync still filling) they cannot be verified yet, so they are taken only
 // from a vouched-for peer; block import verifies them.
 func (cs *chainSyncer) extendSkeleton(best *eth.Peer, strict bool) bool {
@@ -663,7 +724,13 @@ func (cs *chainSyncer) extendSkeleton(best *eth.Peer, strict bool) bool {
 		if len(headers) == 0 {
 			return false // not on the local chain: its head is checked afresh
 		}
-		if err := cs.verifyHeaders(headers); err != nil {
+		headers, err = cs.usableHeaders(headers)
+		if errors.Is(err, consensus.ErrFutureBlock) {
+			log.Debug("Skeleton extend: headers not usable yet", "peer", best.ID(), "err", err)
+			cs.tryLast(best.ID())
+			return false
+		}
+		if err != nil {
 			log.Debug("Skeleton extend: invalid headers, dropping peer", "peer", best.ID(), "err", err)
 			cs.penalize(best.ID())
 			return false

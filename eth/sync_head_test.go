@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/consensus/ethash"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/rawdb"
@@ -289,7 +290,7 @@ func TestSyncTrustedFirst(t *testing.T) {
 			trusted[id] = true
 		}
 		got := slices.Clone(peers) // heaviest first: 0, 1, 2, 3, 4
-		trustedFirst(got, func(p *eth.Peer) bool { return trusted[p.Node().ID()[0]] })
+		moveFirst(got, func(p *eth.Peer) bool { return trusted[p.Node().ID()[0]] })
 		if !slices.Equal(ids(got), tt.want) {
 			t.Errorf("trusted %v: order %v, want %v", tt.trusted, ids(got), tt.want)
 		}
@@ -358,5 +359,171 @@ func TestFetchHead(t *testing.T) {
 	}
 	if _, err := fetchHead(local, common.Hash{1}); err == nil {
 		t.Error("head unknown to the peer: no error")
+	}
+}
+
+// TestSyncSlowClock checks that headers ahead of the local clock neither count
+// against the peer that serves them nor keep the ones below them from being
+// used, both for extending the skeleton and for a new sync target.
+func TestSyncSlowClock(t *testing.T) {
+	// Blocks are 10 seconds apart, and ethash takes them up to 15 seconds ahead:
+	// block 6 is the last one that is not from the future.
+	gspec := &core.Genesis{Config: params.TestChainConfig, Difficulty: big.NewInt(1), Timestamp: uint64(time.Now().Unix()) - 50}
+	_, blocks, _ := core.GenerateChainWithGenesis(gspec, ethash.NewFaker(), 10, nil)
+	valid := make([]*types.Header, len(blocks))
+	for i, b := range blocks {
+		valid[i] = b.Header()
+	}
+	invalid := slices.Clone(valid)
+	invalid[5] = types.CopyHeader(valid[5])
+	invalid[5].Difficulty = new(big.Int).Add(valid[5].Difficulty, common.Big1)
+
+	tests := []struct {
+		name     string
+		local    int // blocks the node has
+		served   []*types.Header
+		extended bool
+		head     uint64 // skeleton head afterwards
+		dropped  bool
+		target   uint64 // sync target for the head of the served chain, 0 for none
+	}{
+		{name: "all usable", local: 4, served: valid[:6], extended: true, head: 6, target: 6},
+		{name: "some ahead", local: 4, served: valid, extended: true, head: 6, target: 6},
+		{name: "all ahead", local: 6, served: valid, head: 6},
+		{name: "invalid", local: 4, served: invalid[:6], head: 4, dropped: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db := rawdb.NewMemoryDatabase()
+			chain, err := core.NewBlockChain(db, gspec, ethash.NewFaker(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer chain.Stop()
+			if _, err := chain.InsertChain(blocks[:tt.local]); err != nil {
+				t.Fatal(err)
+			}
+			h, err := newHandler(&handlerConfig{Database: db, Chain: chain, TxPool: newTestTxPool(), Network: 1, Sync: ethconfig.FullSync})
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.Start(1000)
+			defer h.Stop()
+			if err := h.downloader.BeaconSync(valid[tt.local-1], nil); err != nil {
+				t.Fatal(err)
+			}
+			for i := 0; i < 100 && h.downloader.SkeletonHead() == nil; i++ {
+				time.Sleep(20 * time.Millisecond)
+			}
+
+			// The peer answers header requests by number out of the served chain.
+			app, net := p2p.MsgPipe()
+			defer app.Close()
+			defer net.Close()
+			peer := eth.NewPeer(eth.ETH69, p2p.NewPeerPipe(enode.ID{1}, "", nil, app), app, nil, nil)
+			defer peer.Close()
+			go eth.Handle((*ethHandler)(h), peer)
+			go func() {
+				for {
+					msg, err := net.ReadMsg()
+					if err != nil {
+						return
+					}
+					var req eth.GetBlockHeadersPacket
+					if msg.Code == eth.GetBlockHeadersMsg && msg.Decode(&req) == nil {
+						p2p.Send(net, eth.BlockHeadersMsg, []any{req.RequestId, tt.served[min(req.Origin.Number-1, uint64(len(tt.served))):]})
+					}
+					msg.Discard()
+				}
+			}()
+
+			cs := &chainSyncer{handler: h}
+			if have := cs.extendSkeleton(peer, true); have != tt.extended {
+				t.Errorf("extended: %v, want %v", have, tt.extended)
+			}
+			if have := h.downloader.SkeletonHead().Number.Uint64(); have != tt.head {
+				t.Errorf("skeleton head %d, want %d", have, tt.head)
+			}
+			if have := cs.isPenalized(peer.ID()); have != tt.dropped {
+				t.Errorf("peer dropped: %v, want %v", have, tt.dropped)
+			}
+
+			// The same chain, with its head as the sync target.
+			head := tt.served[len(tt.served)-1]
+			td := weigh(chain.GetTd(blocks[tt.local-1].Hash(), uint64(tt.local)), tt.served[tt.local:])
+			target, err := cs.checkUnlinkedHead(newFakeSource("src", tt.served...), head, td, false)
+			switch {
+			case tt.target == 0 && err == nil:
+				t.Errorf("target %d, want none", target.Number)
+			case tt.target != 0 && err != nil:
+				t.Errorf("no target: %v, want %d", err, tt.target)
+			case tt.target != 0 && target.Number.Uint64() != tt.target:
+				t.Errorf("target %d, want %d", target.Number, tt.target)
+			}
+		})
+	}
+}
+
+// clockEngine is a fake engine whose only check is that a header is not ahead of
+// the clock.
+type clockEngine struct{ longExtraEngine }
+
+func (clockEngine) VerifyHeader(chain consensus.ChainHeaderReader, header *types.Header) error {
+	if header.Time > uint64(time.Now().Unix()) {
+		return consensus.ErrFutureBlock
+	}
+	return nil
+}
+
+func (e clockEngine) VerifyHeaders(chain consensus.ChainHeaderReader, headers []*types.Header) (chan<- struct{}, <-chan error) {
+	results := make(chan error, len(headers))
+	for _, h := range headers {
+		results <- e.VerifyHeader(chain, h)
+	}
+	return make(chan struct{}), results
+}
+
+// TestSyncSlowClockStrictSeal checks that a header ahead of the local clock does
+// not count as built on the ones below it: without it, they have to end in a seal
+// in strict form.
+func TestSyncSlowClockStrictSeal(t *testing.T) {
+	config := *params.TestChainConfig
+	config.Clique = &params.CliqueConfig{Period: 1, Epoch: 30000}
+	gspec := &core.Genesis{Config: &config, Difficulty: big.NewInt(1), ExtraData: make([]byte, 32+20+65)}
+	db := rawdb.NewMemoryDatabase()
+	chain, err := core.NewBlockChain(db, gspec, clockEngine{longExtraEngine{ethash.NewFullFaker()}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer chain.Stop()
+	cs := &chainSyncer{handler: &handler{chain: chain, database: db}}
+
+	// s: seal in strict form, l: not in strict form, S: strict and ahead of the clock.
+	for forms, want := range map[string]int{"s": 1, "sls": 3, "slS": 1, "sllS": 1, "slsS": 3, "ssSs": 2, "lS": 0, "S": 0} {
+		var headers []*types.Header
+		parent := chain.Genesis().Header()
+		for _, f := range forms {
+			h := &types.Header{ParentHash: parent.Hash(), Number: new(big.Int).Add(parent.Number, common.Big1), Difficulty: big.NewInt(2), Extra: make([]byte, 32+65)}
+			if f == 'l' {
+				h.Extra[32+32] = 0xf0
+			}
+			if f == 'S' {
+				h.Time = uint64(time.Now().Unix()) + 100
+			}
+			headers = append(headers, h)
+			parent = h
+		}
+		have, err := cs.usableHeaders(headers)
+		if len(have) != want || errors.Is(err, consensus.ErrFutureBlock) != (want == 0) {
+			t.Errorf("%s: %d headers and error %v, want %d", forms, len(have), err, want)
+		}
+		head := headers[len(headers)-1]
+		target, err := cs.checkUnlinkedHead(newFakeSource("src", headers...), head, weigh(common.Big1, headers), false)
+		if want == 0 && !errors.Is(err, consensus.ErrFutureBlock) {
+			t.Errorf("%s: target %v and error %v, want none", forms, target, err)
+		}
+		if want > 0 && target != headers[want-1] {
+			t.Errorf("%s: target %v and error %v, want header %d", forms, target, err, want)
+		}
 	}
 }
