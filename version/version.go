@@ -19,6 +19,6 @@ package version
 const (
 	Major = 2                 // Major version component of the current release
 	Minor = 5                 // Minor version component of the current release
-	Patch = 2                 // Patch version component of the current release
+	Patch = 3                 // Patch version component of the current release
 	Meta  = "kub-node-stable" // Version metadata to append to the version string
 )
