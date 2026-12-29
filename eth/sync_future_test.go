@@ -1,6 +1,7 @@
 package eth
 
 import (
+	"bytes"
 	"math/big"
 	"testing"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/eth/ethconfig"
 	"github.com/ethereum/go-ethereum/eth/protocols/eth"
 	"github.com/ethereum/go-ethereum/p2p"
@@ -17,14 +19,30 @@ import (
 	"github.com/ethereum/go-ethereum/params"
 )
 
-// TestSyncFutureHeads checks that peers whose heads are ahead of the local clock
-// do not keep a node from syncing with the peers behind them, however many they
-// are.
+// TestSyncFutureHeads checks that peers whose heads are ahead of the local clock,
+// or not in strict form with nothing above them, do not keep a node from syncing
+// with the peers behind them, however many they are, also when the peer behind
+// them was put last itself, before or after them.
 func TestSyncFutureHeads(t *testing.T) {
-	gspec := &core.Genesis{Config: params.TestChainConfig, Difficulty: big.NewInt(1), Timestamp: uint64(time.Now().Unix()) - 1000}
+	config := *params.TestChainConfig
+	config.Clique = &params.CliqueConfig{Period: 1, Epoch: 300} // for the strict form
+	gspec := &core.Genesis{Config: &config, ExtraData: make([]byte, 32+common.AddressLength+crypto.SignatureLength), Difficulty: big.NewInt(1), Timestamp: uint64(time.Now().Unix()) - 1000}
 	_, blocks, _ := core.GenerateChainWithGenesis(gspec, ethash.NewFullFaker(), 10, func(i int, b *core.BlockGen) { b.SetDifficulty(common.Big1) })
 
-	for _, started := range []bool{false, true} {
+	for _, tt := range []struct {
+		started bool
+		loose   bool   // the bad heads are not in strict form, instead of ahead of the clock
+		last    []byte // peers put last beforehand, in this order; 1 is the good one
+	}{
+		{started: false},
+		{started: true},
+		{started: false, last: []byte{1}},
+		{started: true, last: []byte{1}},
+		{started: false, last: []byte{2, 3, 4, 5, 6, 7, 8, 9, 1}},
+		{started: true, last: []byte{2, 3, 4, 5, 6, 7, 8, 9, 1}},
+		{started: false, loose: true},
+		{started: true, loose: true},
+	} {
 		db := rawdb.NewMemoryDatabase()
 		chain, err := core.NewBlockChain(db, gspec, clockEngine{longExtraEngine{ethash.NewFullFaker()}}, nil)
 		if err != nil {
@@ -102,7 +120,7 @@ func TestSyncFutureHeads(t *testing.T) {
 		}
 		add(1, all)
 		h.peers.peer(enode.ID{1}.String()).SetHead(real[len(real)-1].Hash(), weigh(localTd, real))
-		if !started {
+		if !tt.started {
 			if _, err := chain.InsertChain(blocks[3:4]); err != nil {
 				t.Fatal(err)
 			}
@@ -123,9 +141,18 @@ func TestSyncFutureHeads(t *testing.T) {
 				fake = append(fake, f)
 				parent = f
 			}
+			if tt.loose {
+				f := types.CopyHeader(fake[0])
+				f.Time, f.Difficulty = local.Time+1, big.NewInt(100)
+				f.Extra = append([]byte{id}, bytes.Repeat([]byte{0xff}, crypto.SignatureLength)...)
+				fake = []*types.Header{f}
+			}
 			add(id, fake)
 		}
 
+		for _, id := range tt.last {
+			cs.tryLast(enode.ID{id}.String())
+		}
 		reached := 0
 		for call := 1; call <= 12 && reached == 0; call++ {
 			cs.startSync()
@@ -137,7 +164,32 @@ func TestSyncFutureHeads(t *testing.T) {
 			}
 		}
 		if reached == 0 || reached > 3 {
-			t.Errorf("skeleton started %v: real head targeted at call %d (0: never), want 3 at most", started, reached)
+			t.Errorf("skeleton started %v, loose %v, put last %v: real head targeted at call %d (0: never), want 3 at most", tt.started, tt.loose, tt.last, reached)
+		}
+	}
+}
+
+// TestSyncOrderExpired checks that a peer put last is back in its place by weight
+// once its time is up, without another peer having to be put last first.
+func TestSyncOrderExpired(t *testing.T) {
+	var peers []*eth.Peer // heaviest first
+	for id := byte(1); id <= 4; id++ {
+		app, net := p2p.MsgPipe()
+		defer app.Close()
+		defer net.Close()
+		peer := eth.NewPeer(eth.ETH69, p2p.NewPeerPipe(enode.ID{id}, "", nil, app), app, nil, nil)
+		defer peer.Close()
+		peers = append(peers, peer)
+	}
+	expired, last, first, second := peers[0], peers[1], peers[2], peers[3]
+	cs := &chainSyncer{ahead: map[string]time.Time{
+		expired.ID(): time.Now().Add(-time.Second),
+		last.ID():    time.Now().Add(tryLastTime),
+	}}
+	cs.order(peers)
+	for i, want := range []*eth.Peer{expired, first, second, last} {
+		if peers[i] != want {
+			t.Errorf("place %d: have peer %s, want %s", i, peers[i].ID()[:2], want.ID()[:2])
 		}
 	}
 }
